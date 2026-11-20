@@ -24,6 +24,8 @@ namespace Certify.Providers.DeploymentTasks
                 Id = "Certify.Providers.DeploymentTasks.CCS",
                 Title = "Deploy to Centralized Certificate Store (CCS)",
                 DefaultTitle = "Deploy to CCS",
+                ProviderCategoryId = DeploymentTaskProviderCategories.WebServers,
+                Icon = "windows",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.LocalAsService | DeploymentContextType.LocalAsUser | DeploymentContextType.WindowsNetwork,

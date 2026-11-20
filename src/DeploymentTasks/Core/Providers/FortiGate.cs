@@ -36,6 +36,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.FortiGate",
                 Title = "Deploy to FortiGate",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Firewalls,
+                Icon = "fortinet",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

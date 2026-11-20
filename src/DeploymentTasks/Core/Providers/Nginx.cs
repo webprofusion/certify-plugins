@@ -18,6 +18,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.Nginx",
                 Title = "Deploy to nginx",
+                ProviderCategoryId = DeploymentTaskProviderCategories.WebServers,
+                Icon = "nginx",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.LocalAsService | DeploymentContextType.LocalAsUser | DeploymentContextType.WindowsNetwork | DeploymentContextType.SSH,

@@ -19,6 +19,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.Powershell",
                 Title = "Run Powershell Script",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Automation,
+                Icon = "powershell",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.Any,
                 SupportedContexts = DeploymentContextType.LocalAsService | DeploymentContextType.LocalAsUser | DeploymentContextType.WindowsNetwork,

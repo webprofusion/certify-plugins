@@ -22,6 +22,8 @@ namespace Certify.Providers.DeploymentTasks
                 Id = "Certify.Providers.DeploymentTasks.Exchange",
                 Title = "Deploy to Microsoft Exchange (2013 or higher)",
                 DefaultTitle = "Deploy to Exchange",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Windows,
+                Icon = "exchange",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.LocalAsService | DeploymentContextType.LocalAsUser | DeploymentContextType.WindowsNetwork,

@@ -41,6 +41,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.PaloAlto",
                 Title = "Deploy to Palo Alto Networks Firewall",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Firewalls,
+                Icon = "palo-alto",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

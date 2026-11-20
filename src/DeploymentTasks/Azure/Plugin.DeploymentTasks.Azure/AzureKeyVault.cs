@@ -27,6 +27,8 @@ namespace Plugin.DeploymentTasks.Azure
             {
                 Id = "Certify.Providers.DeploymentTasks.AzureKeyVault",
                 Title = "Deploy to Azure Key Vault",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Vaults,
+                Icon = "azure",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

@@ -27,6 +27,8 @@ namespace Plugin.DeploymentTasks.Azure
             {
                 Id = "Certify.Providers.DeploymentTasks.AzureAppService",
                 Title = "Deploy to Azure App Service [deprecated]",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Cloud,
+                Icon = "azure",
                 IsExperimental = true,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

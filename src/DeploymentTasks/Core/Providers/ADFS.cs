@@ -73,6 +73,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.ADFS",
                 Title = "Deploy to ADFS",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Windows,
+                Icon = "windows",
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.LocalAsService | DeploymentContextType.LocalAsUser | DeploymentContextType.WindowsNetwork,
                 IsExperimental = false,

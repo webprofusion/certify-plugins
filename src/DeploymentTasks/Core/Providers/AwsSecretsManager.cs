@@ -46,6 +46,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.AwsSecretsManager",
                 Title = "Deploy to AWS Secrets Manager",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Vaults,
+                Icon = "secret-key",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

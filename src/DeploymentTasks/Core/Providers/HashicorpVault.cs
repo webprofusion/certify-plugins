@@ -22,6 +22,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.HashicorpVault",
                 Title = "Deploy to Hashicorp Vault",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Vaults,
+                Icon = "hashicorp-vault",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

@@ -49,6 +49,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.GoogleCertificateManager",
                 Title = "Deploy to Google Cloud Certificate Manager",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Cloud,
+                Icon = "load-balancer",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

@@ -31,6 +31,8 @@ namespace Certify.Providers.DeploymentTasks
                 Id = "Certify.Providers.DeploymentTasks.UpdatePortBinding",
                 Title = "Update Port Binding",
                 DefaultTitle = "Update Port Binding",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Windows,
+                Icon = "windows",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.LocalAsService,

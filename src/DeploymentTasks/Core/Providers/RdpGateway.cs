@@ -21,6 +21,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.RDPGateway",
                 Title = "Deploy to RDP Gateway Service",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Windows,
+                Icon = "windows",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.LocalAsService | DeploymentContextType.LocalAsUser | DeploymentContextType.WindowsNetwork,

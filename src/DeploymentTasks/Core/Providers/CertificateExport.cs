@@ -42,6 +42,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.CertificateExport",
                 Title = "Export Certificate",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Files,
+                Icon = "file-export",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.LocalAsService | DeploymentContextType.LocalAsUser | DeploymentContextType.WindowsNetwork | DeploymentContextType.SSH,

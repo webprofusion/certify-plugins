@@ -19,6 +19,8 @@ namespace Plugin.DeploymentTasks.Custom
             {
                 Id = "Certify.Providers.DeploymentTasks.Custom",
                 Title = "Example Custom Plugin Task",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Other,
+                Icon = "server",
                 IsExperimental = true,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.LocalAsService,

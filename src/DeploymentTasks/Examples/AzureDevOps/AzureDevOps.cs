@@ -34,6 +34,8 @@ namespace Plugin.DeploymentTasks.AzureDevOps
             {
                 Id = "Certify.Providers.DeploymentTasks.AzureDevOps",
                 Title = "Add/Update Thumbprint in Azure DevOps",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Other,
+                Icon = "terminal",
                 IsExperimental = true,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

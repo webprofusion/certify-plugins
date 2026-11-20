@@ -31,6 +31,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.Tomcat",
                 Title = "Deploy to Tomcat",
+                ProviderCategoryId = DeploymentTaskProviderCategories.WebServers,
+                Icon = "tomcat",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.LocalAsService | DeploymentContextType.LocalAsUser | DeploymentContextType.WindowsNetwork | DeploymentContextType.SSH,

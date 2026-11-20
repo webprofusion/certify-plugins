@@ -28,6 +28,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.ShellExecute",
                 Title = "Run...",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Automation,
+                Icon = "terminal",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.LocalAsService | DeploymentContextType.LocalAsUser | DeploymentContextType.SSH,

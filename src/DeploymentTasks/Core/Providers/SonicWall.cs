@@ -35,6 +35,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.SonicWall",
                 Title = "Deploy to SonicWall",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Firewalls,
+                Icon = "firewall",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

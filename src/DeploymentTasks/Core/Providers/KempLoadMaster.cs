@@ -34,6 +34,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.KempLoadMaster",
                 Title = "Deploy to Kemp LoadMaster",
+                ProviderCategoryId = DeploymentTaskProviderCategories.LoadBalancers,
+                Icon = "progress",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

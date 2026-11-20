@@ -27,6 +27,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.Apache",
                 Title = "Deploy to Apache",
+                ProviderCategoryId = DeploymentTaskProviderCategories.WebServers,
+                Icon = "apache",
                 Description = "Deploy latest certificate to Local or Remote Apache Server",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,

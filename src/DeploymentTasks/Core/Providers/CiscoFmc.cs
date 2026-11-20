@@ -43,6 +43,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.CiscoFmc",
                 Title = "Deploy to Cisco Secure Firewall (FMC)",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Firewalls,
+                Icon = "cisco",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

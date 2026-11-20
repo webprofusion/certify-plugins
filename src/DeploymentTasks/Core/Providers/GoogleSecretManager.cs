@@ -43,6 +43,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.GoogleSecretManager",
                 Title = "Deploy to Google Cloud Secret Manager",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Vaults,
+                Icon = "secret-key",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

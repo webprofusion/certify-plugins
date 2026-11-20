@@ -51,6 +51,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.AwsCertificateManager",
                 Title = "Deploy to AWS Certificate Manager",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Cloud,
+                Icon = "aws-certificate-manager",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

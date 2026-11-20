@@ -57,6 +57,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.ServiceManager",
                 Title = "Restart a Service",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Automation,
+                Icon = "service-restart",
                 IsExperimental = false,
                 HasDynamicParameters = true,
                 UsageType = DeploymentProviderUsage.Any,

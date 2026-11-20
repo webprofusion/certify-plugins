@@ -22,6 +22,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.Doppler",
                 Title = "Deploy to Doppler",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Vaults,
+                Icon = "secret-key",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

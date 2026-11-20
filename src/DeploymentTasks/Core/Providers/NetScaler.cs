@@ -36,6 +36,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.NetScaler",
                 Title = "Deploy to NetScaler ADC",
+                ProviderCategoryId = DeploymentTaskProviderCategories.LoadBalancers,
+                Icon = "load-balancer",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

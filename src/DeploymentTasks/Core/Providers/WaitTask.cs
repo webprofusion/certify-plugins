@@ -18,6 +18,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.Wait",
                 Title = "Wait For N Seconds..",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Automation,
+                Icon = "wait",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.Any,
                 SupportedContexts = DeploymentContextType.LocalAsService,

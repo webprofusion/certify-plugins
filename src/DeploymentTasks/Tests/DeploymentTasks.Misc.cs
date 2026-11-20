@@ -84,6 +84,12 @@ namespace Certify.Tests.DeploymentTaskTests
 
             // all providers have a unique description
             Assert.AreEqual(allProviders.Count, allProviders.Select(p => p.Description).Distinct().Count());
+
+            foreach (var provider in allProviders)
+            {
+                Assert.IsFalse(string.IsNullOrWhiteSpace(provider.Icon), $"{provider.Title} has an icon");
+                Assert.IsFalse(string.IsNullOrWhiteSpace(provider.ProviderCategoryId), $"{provider.Title} has a category");
+            }
         }
 
         [TestMethod, TestCategory("Misc")]

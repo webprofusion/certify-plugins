@@ -24,6 +24,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.GenericServer",
                 Title = "Deploy to Generic Server (multi-purpose)",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Files,
+                Icon = "server",
                 Description = "Deploy latest certificate as component files (PEM, CRT, KEY) to Local or Remote Server",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,

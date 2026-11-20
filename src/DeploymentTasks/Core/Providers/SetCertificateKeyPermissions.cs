@@ -20,6 +20,8 @@ namespace Certify.Providers.DeploymentTasks
                 Id = "Certify.Providers.DeploymentTasks.SetCertificateKeyPermissions",
                 Title = "Set Certificate Key Permissions",
                 DefaultTitle = "Set Certificate Key Permissions",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Windows,
+                Icon = "windows",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.LocalAsService,

@@ -35,6 +35,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.CyberArkConjur",
                 Title = "Deploy to CyberArk Conjur",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Vaults,
+                Icon = "secret-key",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

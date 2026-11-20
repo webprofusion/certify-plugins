@@ -36,6 +36,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.F5BigIp",
                 Title = "Deploy to F5 BIG-IP",
+                ProviderCategoryId = DeploymentTaskProviderCategories.LoadBalancers,
+                Icon = "f5",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,

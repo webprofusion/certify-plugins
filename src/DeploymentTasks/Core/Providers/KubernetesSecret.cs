@@ -59,6 +59,8 @@ namespace Certify.Providers.DeploymentTasks
             {
                 Id = "Certify.Providers.DeploymentTasks.KubernetesSecret",
                 Title = "Deploy to Kubernetes TLS Secret",
+                ProviderCategoryId = DeploymentTaskProviderCategories.Cloud,
+                Icon = "secret-key",
                 IsExperimental = false,
                 UsageType = DeploymentProviderUsage.PostRequest,
                 SupportedContexts = DeploymentContextType.ExternalCredential,
