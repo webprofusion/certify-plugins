@@ -252,6 +252,100 @@ namespace Tests.Plugin.CertificateManagers
         }
 
         [TestMethod]
+        public async Task ScriptWrappersRunTheScriptsAsTheSourceDid()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("Runs the wrappers written for Windows.");
+            }
+
+            var dnsScript = Path.Combine(_root, "dns script.ps1");
+            File.WriteAllText(dnsScript, """
+                param($action, $identifier, $record, $token, $flag)
+                Write-Output "$action|$identifier|$record|$token|$($flag.GetType().Name)"
+                exit 3
+                """);
+
+            // found from the tool's settings as it was written there, with an environment variable
+            Environment.SetEnvironmentVariable("CERTIFY_TEST_SCRIPTS", _root);
+            var installScript = Path.Combine(_root, "install.ps1");
+            File.WriteAllText(installScript, """
+                param($thumbprint, $services, $count)
+                Write-Output "$thumbprint|$services|$($count.GetType().Name)"
+                """);
+
+            WriteRenewal("cf",
+                $$"""{ "Script": {{JsonSerializer.Serialize(dnsScript)}}, "CreateScriptArguments": "create {Identifier} {RecordName} {Token} $true", "Plugin": "8f1da72e-f727-49f0-8546-ef69e5ecec32" }""",
+                installations: """[ { "Script": "%CERTIFY_TEST_SCRIPTS%\\install.ps1", "ScriptParameters": "'{CertThumbprint}' 'IIS,SMTP' 1", "Plugin": "3bb22c70-358d-4251-86bd-11858363d913" } ]""");
+
+            // wrappers are written under the app data folder at import, so the test gives it one of its own
+            var appData = Path.Combine(_root, "appdata");
+            Environment.SetEnvironmentVariable("CERTIFY_APPDATA_PATH", appData);
+
+            try
+            {
+                var context = Context();
+                context.ChallengeProviders.Add(new ChallengeProviderDefinition
+                {
+                    Id = "DNS01.Scripting",
+                    Title = "Script",
+                    ProviderParameters =
+                    [
+                        new ProviderParameter { Key = "createscriptpath", Name = "Create Script Path", IsCredential = false },
+                        new ProviderParameter { Key = "deletescriptpath", Name = "Delete Script Path", IsCredential = false }
+                    ]
+                });
+                context.DeploymentProviders.Add(new DeploymentProviderDefinition { Id = "Certify.Providers.DeploymentTasks.Powershell", Title = "Run PowerShell Script" });
+
+                var manager = await GetManager();
+                var plan = await manager.PrepareMigrationPlan(ItemId, context, null);
+
+                Assert.IsNotNull(plan);
+                Assert.IsTrue(plan.CanImport, string.Join("; ", plan.Findings.Where(f => f.IsUnresolved).Select(f => f.Description)));
+                Assert.IsFalse(Directory.Exists(appData), "The preview writes nothing");
+
+                var wrappers = new List<string>();
+                foreach (var draft in plan.Credentials.Where(c => c.IsInlineValue))
+                {
+                    wrappers.Add((await manager.ResolveCredentialValues(ItemId, draft))[ExternalMigrationCredentialDraft.InlineValueKey]);
+                }
+
+                // the DNS script is given a wildcard's name without its prefix, its arguments are read as PowerShell (the
+                // token stays one quoted value though it starts with -, and $true is a boolean) and its exit code is returned
+                var dnsWrapper = wrappers.First(w => w.EndsWith("dns-create.cmd", StringComparison.OrdinalIgnoreCase));
+                var dns = Run("cmd.exe", $"/c \"\"{dnsWrapper}\" *.example.com _acme-challenge.example.com -abc123 zone-1\"");
+
+                StringAssert.Contains(dns.Output, "create|example.com|_acme-challenge.example.com|-abc123|Boolean", File.ReadAllText(dnsWrapper));
+                Assert.AreEqual(3, dns.ExitCode, dns.Output);
+
+                // the installation script gets its arguments as the source gave them: quotes group and are not part of the value
+                var installWrapper = wrappers.First(w => w.EndsWith("install0.ps1", StringComparison.OrdinalIgnoreCase));
+                var install = Run("powershell.exe",
+                    $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"& '{installWrapper}' -result ([pscustomobject]@{{ ManagedItem = [pscustomobject]@{{ CertificateThumbprintHash = 'ABCD1234' }} }})\"");
+
+                StringAssert.Contains(install.Output, "ABCD1234|IIS,SMTP|Int32", File.ReadAllText(installWrapper));
+                Assert.AreEqual(0, install.ExitCode, install.Output);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("CERTIFY_APPDATA_PATH", null);
+                Environment.SetEnvironmentVariable("CERTIFY_TEST_SCRIPTS", null);
+            }
+        }
+
+        private static (int ExitCode, string Output) Run(string file, string arguments)
+        {
+            var startInfo = new System.Diagnostics.ProcessStartInfo(file, arguments) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+            using var process = System.Diagnostics.Process.Start(startInfo)!;
+
+            var errors = process.StandardError.ReadToEndAsync();
+            var output = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+
+            return (process.ExitCode, output + errors.Result);
+        }
+
+        [TestMethod]
         public async Task SourceRemovalLeavesCacheFilesOfARenewalWithALongerId()
         {
             WriteRenewal("cf", """{ "Plugin": "e45d62b9-f9a8-441e-b95f-c5ee0dcd8040" }""");

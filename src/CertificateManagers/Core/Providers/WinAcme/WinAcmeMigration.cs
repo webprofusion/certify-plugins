@@ -1365,36 +1365,67 @@ namespace Certify.Plugin.CertificateManagers.Providers.WinAcme
             private string WriteDnsWrapper(string action, string script, string arguments)
             {
                 var isPowerShell = script.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase);
+
+                if (isPowerShell && (arguments.Contains(" {Token} ", StringComparison.OrdinalIgnoreCase) || arguments.EndsWith(" {Token}", StringComparison.OrdinalIgnoreCase)))
+                {
+                    // as the source does for a PowerShell script, so a value starting with - is not read as a parameter name
+                    arguments = Regex.Replace(arguments, Regex.Escape("{Token}"), "\"{Token}\"", RegexOptions.IgnoreCase);
+                }
+
+                static string Placeholders(string text, string identifier, string record, string token, string zone) => text
+                    .Replace("{Identifier}", identifier, StringComparison.OrdinalIgnoreCase)
+                    .Replace("{RecordName}", record, StringComparison.OrdinalIgnoreCase)
+                    .Replace("{NodeName}", record, StringComparison.OrdinalIgnoreCase)
+                    .Replace("{Token}", token, StringComparison.OrdinalIgnoreCase)
+                    .Replace("{ZoneName}", zone, StringComparison.OrdinalIgnoreCase);
+
+                var header = $"Created by Certify The Web from {Tool} renewal {Renewal.Id}.";
                 string path;
                 string content;
 
+                // the source gives the script a wildcard's name without its *. prefix (the identifier of the ACME
+                // authorization), where the script DNS provider here gives the name as requested, so the prefix is removed
+
                 if (OperatingSystem.IsWindows())
                 {
-                    var args = arguments.Replace("%", "%%")
-                        .Replace("{Identifier}", "%1", StringComparison.OrdinalIgnoreCase)
-                        .Replace("{RecordName}", "%2", StringComparison.OrdinalIgnoreCase)
-                        .Replace("{NodeName}", "%2", StringComparison.OrdinalIgnoreCase)
-                        .Replace("{Token}", "%3", StringComparison.OrdinalIgnoreCase)
-                        .Replace("{ZoneName}", "%4", StringComparison.OrdinalIgnoreCase);
+                    string command;
 
-                    var command = isPowerShell ? $"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{script}\" {args}" : $"\"{script}\" {args}";
+                    if (isPowerShell)
+                    {
+                        // the source runs a PowerShell script as a command rather than a file, so its arguments are read as
+                        // PowerShell (quotes group words, $true and @() keep their meaning) and the script's exit code is returned
+                        var args = Placeholders(arguments.Replace("\"", "\"\"\"").Replace("%", "%%"), "%IDENTIFIER%", "%2", "%3", "%4");
+                        command = $"powershell.exe -noninteractive -executionpolicy bypass -command \"&{{&'{script.Replace("'", "''")}' {args}; exit $LastExitCode}}\"";
+                    }
+                    else
+                    {
+                        var args = Placeholders(arguments.Replace("%", "%%"), "%IDENTIFIER%", "%2", "%3", "%4");
+                        command = $"\"{script}\" {args}";
+                    }
 
                     path = WrapperPath($"dns-{action}", ".cmd");
-                    content = $"@echo off\r\nrem Created by Certify The Web from {Tool} renewal {Renewal.Id}.\r\nrem Runs the original DNS script with its original arguments.\r\n{command}\r\nexit /b %ERRORLEVEL%\r\n";
+                    content = $"@echo off\r\nrem {header}\r\nrem Runs the original DNS script with its original arguments.\r\nsetlocal\r\nset \"IDENTIFIER=%~1\"\r\nif \"%IDENTIFIER:~0,2%\"==\"*.\" set \"IDENTIFIER=%IDENTIFIER:~2%\"\r\n{command}\r\nexit /b %ERRORLEVEL%\r\n";
                 }
                 else
                 {
-                    var args = arguments
-                        .Replace("{Identifier}", "\"$1\"", StringComparison.OrdinalIgnoreCase)
-                        .Replace("{RecordName}", "\"$2\"", StringComparison.OrdinalIgnoreCase)
-                        .Replace("{NodeName}", "\"$2\"", StringComparison.OrdinalIgnoreCase)
-                        .Replace("{Token}", "\"$3\"", StringComparison.OrdinalIgnoreCase)
-                        .Replace("{ZoneName}", "\"$4\"", StringComparison.OrdinalIgnoreCase);
+                    string command;
 
-                    var command = isPowerShell ? $"pwsh -NoProfile -File '{script}' {args}" : $"'{script}' {args}";
+                    if (isPowerShell)
+                    {
+                        // inside the shell's double quotes, so what PowerShell is to read is escaped for the shell first
+                        static string ForShell(string text) => text.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("$", "\\$").Replace("`", "\\`");
+
+                        var args = Placeholders(ForShell(arguments), "$IDENTIFIER", "$2", "$3", "$4");
+                        command = $"pwsh -noninteractive -executionpolicy bypass -command \"&{{&'{ForShell(script.Replace("'", "''"))}' {args}; exit \\$LastExitCode}}\"";
+                    }
+                    else
+                    {
+                        var args = Placeholders(arguments, "\"$IDENTIFIER\"", "\"$2\"", "\"$3\"", "\"$4\"");
+                        command = $"'{script}' {args}";
+                    }
 
                     path = WrapperPath($"dns-{action}", ".sh");
-                    content = $"#!/bin/sh\n# Created by Certify The Web from {Tool} renewal {Renewal.Id}.\n# Runs the original DNS script with its original arguments.\nexec {command}\n";
+                    content = $"#!/bin/sh\n# {header}\n# Runs the original DNS script with its original arguments.\nIDENTIFIER=\"${{1#\\*.}}\"\nexec {command}\n";
                 }
 
                 File.WriteAllText(path, content);
@@ -1539,6 +1570,7 @@ namespace Certify.Plugin.CertificateManagers.Providers.WinAcme
                     case SourceInstallationKinds.Script:
                         {
                             var script = Option(options, "Script");
+                            script = string.IsNullOrWhiteSpace(script) ? script : ResolveScriptPath(script);
                             var parameters = Option(options, "ScriptParameters") ?? "";
 
                             if (string.IsNullOrWhiteSpace(script))
@@ -1570,7 +1602,6 @@ namespace Certify.Plugin.CertificateManagers.Providers.WinAcme
                 }
 
                 _d.Installations.Add(installation);
-                            script = string.IsNullOrWhiteSpace(script) ? script : ResolveScriptPath(script);
             }
 
             /// <summary>
@@ -1610,7 +1641,8 @@ foreach ($name in $names) {{ $arguments = $arguments -ireplace [regex]::Escape("
 $script = {Quote(script)}
 if ($script.EndsWith('.ps1', [StringComparison]::OrdinalIgnoreCase)) {{
     $exe = $(if ($IsLinux -or $IsMacOS) {{ 'pwsh' }} else {{ 'powershell.exe' }})
-    $exeArgs = ""-NoProfile -ExecutionPolicy Bypass -File `""$script`"" $arguments""
+    # as the source runs a PowerShell script: a command rather than a file, so the arguments are read as PowerShell
+    $exeArgs = '-noninteractive -executionpolicy bypass -command ""&{{&''' + $script.Replace(""'"", ""''"") + ''' ' + $arguments.Replace('""', '""""""') + '; exit $LastExitCode}}""'
 }} else {{
     $exe = $script
     $exeArgs = $arguments
@@ -1786,6 +1818,57 @@ if ($process.ExitCode -ne 0) {{ throw ""$script exited with code $($process.Exit
             }
 
             /// <summary>
+            /// The cached files which removing the renewal deletes, with a note for any left in place. Cached files are
+            /// found by the renewal id they start with, so a file is left where that does not show it is this renewal's:
+            /// one named for another renewal whose longer id starts with this id (web-api-... against web), and every
+            /// file when the cache folder is also a folder the renewal's stores export certificate files to
+            /// </summary>
+            internal (List<FileInfo> Files, List<string> Kept) FindRemovableCacheFiles(IEnumerable<string> otherRenewalIds, SourceRenewalDescription description)
+            {
+                var files = FindCacheFiles();
+                var kept = new List<string>();
+
+                if (files.Count == 0)
+                {
+                    return (files, kept);
+                }
+
+                static string? Normalise(string? folder)
+                {
+                    try
+                    {
+                        return string.IsNullOrWhiteSpace(folder) ? null : Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    }
+                    catch (Exception)
+                    {
+                        return null;
+                    }
+                }
+
+                var cacheFolder = Normalise(CacheFolder.FullName);
+
+                if (description.Outputs.Any(o => string.Equals(Normalise(o.Settings.GetValueOrDefault(SourceSettingNames.Path)), cacheFolder, StringComparison.OrdinalIgnoreCase)))
+                {
+                    kept.Add($"The cached files in {cacheFolder}, as certificate files are exported to the same folder and cannot be told apart from them");
+                    return ([], kept);
+                }
+
+                var id = Renewal.Id!;
+                var longerIds = otherRenewalIds.Where(other => other.Length > id.Length && other.StartsWith(id, StringComparison.OrdinalIgnoreCase)).ToList();
+
+                var othersFiles = files
+                    .Where(f => longerIds.Any(other => f.Name.StartsWith(other + "-", StringComparison.OrdinalIgnoreCase) || f.Name.StartsWith(other + ".", StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
+
+                if (othersFiles.Count > 0)
+                {
+                    kept.Add($"{othersFiles.Count} cached file{(othersFiles.Count == 1 ? "" : "s")} named for another renewal whose id starts with {id}");
+                }
+
+                return (files.Except(othersFiles).ToList(), kept);
+            }
+
+            /// <summary>
             /// The certificate last issued for this item, with its key, from the tool's cache
             /// </summary>
             internal SourceCertificateMaterial? FindCachedCertificate(out string? note, bool keepData)
@@ -1854,57 +1937,6 @@ if ($process.ExitCode -ne 0) {{ throw ""$script exited with code $($process.Exit
                             };
                         }
                         finally
-            /// <summary>
-            /// The cached files which removing the renewal deletes, with a note for any left in place. Cached files are
-            /// found by the renewal id they start with, so a file is left where that does not show it is this renewal's:
-            /// one named for another renewal whose longer id starts with this id (web-api-... against web), and every
-            /// file when the cache folder is also a folder the renewal's stores export certificate files to
-            /// </summary>
-            internal (List<FileInfo> Files, List<string> Kept) FindRemovableCacheFiles(IEnumerable<string> otherRenewalIds, SourceRenewalDescription description)
-            {
-                var files = FindCacheFiles();
-                var kept = new List<string>();
-
-                if (files.Count == 0)
-                {
-                    return (files, kept);
-                }
-
-                static string? Normalise(string? folder)
-                {
-                    try
-                    {
-                        return string.IsNullOrWhiteSpace(folder) ? null : Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                    }
-                    catch (Exception)
-                    {
-                        return null;
-                    }
-                }
-
-                var cacheFolder = Normalise(CacheFolder.FullName);
-
-                if (description.Outputs.Any(o => string.Equals(Normalise(o.Settings.GetValueOrDefault(SourceSettingNames.Path)), cacheFolder, StringComparison.OrdinalIgnoreCase)))
-                {
-                    kept.Add($"The cached files in {cacheFolder}, as certificate files are exported to the same folder and cannot be told apart from them");
-                    return ([], kept);
-                }
-
-                var id = Renewal.Id!;
-                var longerIds = otherRenewalIds.Where(other => other.Length > id.Length && other.StartsWith(id, StringComparison.OrdinalIgnoreCase)).ToList();
-
-                var othersFiles = files
-                    .Where(f => longerIds.Any(other => f.Name.StartsWith(other + "-", StringComparison.OrdinalIgnoreCase) || f.Name.StartsWith(other + ".", StringComparison.OrdinalIgnoreCase)))
-                    .ToList();
-
-                if (othersFiles.Count > 0)
-                {
-                    kept.Add($"{othersFiles.Count} cached file{(othersFiles.Count == 1 ? "" : "s")} named for another renewal whose id starts with {id}");
-                }
-
-                return (files.Except(othersFiles).ToList(), kept);
-            }
-
                         {
                             foreach (var c in collection)
                             {
