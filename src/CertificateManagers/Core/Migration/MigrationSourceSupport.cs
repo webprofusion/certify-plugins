@@ -408,8 +408,15 @@ namespace Certify.Plugin.CertificateManagers.Migration
         {
             var variables = string.Join("\n", environment.Select(e => $"$psi.EnvironmentVariables[{PowerShellQuote(e.Name)}] = [string]({e.Expression})"));
 
-            var content = $@"# {header}
+            var content = $@"# {SingleLine(header)}
 param($result)
+        /// <summary>
+        /// Text for a one line comment. A header which quotes a source's command would otherwise carry the command's
+        /// line breaks into the script, where the lines after the first are no longer a comment
+        /// </summary>
+        private static string SingleLine(string? text) =>
+            string.Join(" ", (text ?? "").Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(l => l.Trim()));
+
 
 $item = $result.ManagedItem
 $command = {PowerShellQuote(command)}
@@ -453,7 +460,7 @@ if ($process.ExitCode -ne 0) {{ throw ""$command exited with code $($process.Exi
             if (OperatingSystem.IsWindows())
             {
                 path = pathWithoutExtension + ".cmd";
-                content.Append($"@echo off\r\nrem {header}\r\nsetlocal\r\nset \"IDENTIFIER=%~1\"\r\nif \"%IDENTIFIER:~0,2%\"==\"*.\" set \"IDENTIFIER=%IDENTIFIER:~2%\"\r\nset \"RECORD=%~2\"\r\nset \"VALUE=%~3\"\r\n");
+                content.Append($"@echo off\r\nrem {SingleLine(header)}\r\nsetlocal\r\nset \"IDENTIFIER=%~1\"\r\nif \"%IDENTIFIER:~0,2%\"==\"*.\" set \"IDENTIFIER=%IDENTIFIER:~2%\"\r\nset \"RECORD=%~2\"\r\nset \"VALUE=%~3\"\r\n");
 
                 foreach (var (name, value) in environment)
                 {
@@ -465,7 +472,7 @@ if ($process.ExitCode -ne 0) {{ throw ""$command exited with code $($process.Exi
             else
             {
                 path = pathWithoutExtension + ".sh";
-                content.Append($"#!/bin/sh\n# {header}\nIDENTIFIER=\"${{1#\\*.}}\"\nRECORD=\"$2\"\nVALUE=\"$3\"\n");
+                content.Append($"#!/bin/sh\n# {SingleLine(header)}\nIDENTIFIER=\"${{1#\\*.}}\"\nRECORD=\"$2\"\nVALUE=\"$3\"\n");
 
                 foreach (var (name, value) in environment)
                 {
