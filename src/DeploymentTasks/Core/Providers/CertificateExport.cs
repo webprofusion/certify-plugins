@@ -311,6 +311,13 @@ namespace Certify.Providers.DeploymentTasks
                         results.AddRange(copyResults);
                     }
                 }
+                else
+                {
+                    // nothing was copied, which must not pass as a completed export
+                    var err = $"{definition.Title}: the task's target type [{settings.ChallengeProvider}] is not one this task can export to, so nothing was exported. Edit the task and select where it runs.";
+                    log?.Error(err);
+                    results.Add(new ActionResult(err, false));
+                }
             }
             catch (Exception exp)
             {
