@@ -36,6 +36,12 @@ namespace Certify.Providers.DeploymentTasks
         public const string SerialAnnotation = "certifytheweb.com/certificate-serial";
         public const string ExpiryAnnotation = "certifytheweb.com/certificate-expiry";
 
+        /// <summary>
+        /// Serial number of the certificate the workloads were last restarted for. A run which writes the secret but cannot
+        /// restart a workload leaves this behind the secret's certificate, so the next run makes the restarts it owes
+        /// </summary>
+        public const string RestartedSerialAnnotation = "certifytheweb.com/workloads-restarted-for-serial";
+
         private const string TlsSecretType = "kubernetes.io/tls";
         private const string FieldManager = "certify-the-web";
         private const string RestartedAtAnnotation = "kubectl.kubernetes.io/restartedAt";
@@ -173,6 +179,7 @@ namespace Certify.Providers.DeploymentTasks
 
             var tlsCrt = cert == null ? null : Convert.ToBase64String(Encoding.ASCII.GetBytes(cert.FullChainPem));
             var tlsKey = cert == null ? null : Convert.ToBase64String(Encoding.ASCII.GetBytes(cert.Pkcs8KeyPem()));
+            using var leaf = cert == null ? null : X509Certificate2.CreateFromPem(cert.CertPem);
 
             try
             {
@@ -203,10 +210,17 @@ namespace Certify.Providers.DeploymentTasks
 
                 var upToDate = secret != null && tlsCrt != null && (string)secret["data"]?["tls.crt"] == tlsCrt && (string)secret["data"]?["tls.key"] == tlsKey;
 
+                // an earlier run may have written this certificate without managing to restart every workload
+                var restartsOwed = upToDate && settings.Workloads.Any() && (string)secret["metadata"]?["annotations"]?[RestartedSerialAnnotation] != leaf.SerialNumber;
+
                 if (!apply)
                 {
                     var preview = new StringBuilder($"Connected to the Kubernetes API server at {credential.Server}. ");
-                    if (upToDate)
+                    if (restartsOwed)
+                    {
+                        preview.Append($"Secret {secretRef} already holds this certificate, but the workloads have not all been restarted for it, so deploying would restart {string.Join(", ", settings.Workloads.Select(w => w.Display))}.");
+                    }
+                    else if (upToDate)
                     {
                         preview.Append($"Secret {secretRef} already holds this certificate, so deploying would change nothing.");
                     }
@@ -252,47 +266,65 @@ namespace Certify.Providers.DeploymentTasks
                     return results;
                 }
 
-                if (upToDate)
+                if (upToDate && !restartsOwed)
                 {
                     results.Add(new ActionResult($"Kubernetes: secret {secretRef} is already up to date.", true));
                     return results;
                 }
 
-                using var leaf = X509Certificate2.CreateFromPem(cert.CertPem);
-                var applied = new JsonObject
+                JsonObject SecretToApply(bool workloadsRestarted)
                 {
-                    ["apiVersion"] = "v1",
-                    ["kind"] = "Secret",
-                    ["metadata"] = new JsonObject
+                    var annotations = new JsonObject
                     {
-                        ["name"] = settings.SecretName,
-                        ["namespace"] = settings.Namespace,
-                        ["annotations"] = new JsonObject
-                        {
-                            [ManagedCertificateAnnotation] = managedCert.Id,
-                            [SerialAnnotation] = leaf.SerialNumber,
-                            [ExpiryAnnotation] = leaf.NotAfter.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-                        }
-                    },
-                    ["type"] = TlsSecretType,
-                    ["data"] = new JsonObject
+                        [ManagedCertificateAnnotation] = managedCert.Id,
+                        [SerialAnnotation] = leaf.SerialNumber,
+                        [ExpiryAnnotation] = leaf.NotAfter.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+                    };
+
+                    if (workloadsRestarted)
                     {
-                        ["tls.crt"] = tlsCrt,
-                        ["tls.key"] = tlsKey
+                        annotations[RestartedSerialAnnotation] = leaf.SerialNumber;
                     }
-                };
 
-                log?.Information($"Kubernetes: {(secret == null ? "creating" : "updating")} TLS secret {secretRef}");
-
-                // server side apply creates or updates only the fields given; force takes them over from other field managers such as kubectl
-                var written = await api.Send(HttpMethod.Patch, $"{SecretPath(settings.Namespace, settings.SecretName)}?fieldManager={FieldManager}&force=true", applied, "application/apply-patch+yaml", cancellationToken);
-                if (!written.IsSuccess)
-                {
-                    results.Add(new ActionResult($"Kubernetes: could not {(secret == null ? "create" : "update")} secret {secretRef}: {written.Error}", false));
-                    return results;
+                    return new JsonObject
+                    {
+                        ["apiVersion"] = "v1",
+                        ["kind"] = "Secret",
+                        ["metadata"] = new JsonObject
+                        {
+                            ["name"] = settings.SecretName,
+                            ["namespace"] = settings.Namespace,
+                            ["annotations"] = annotations
+                        },
+                        ["type"] = TlsSecretType,
+                        ["data"] = new JsonObject
+                        {
+                            ["tls.crt"] = tlsCrt,
+                            ["tls.key"] = tlsKey
+                        }
+                    };
                 }
 
-                results.Add(new ActionResult($"Kubernetes: {(secret == null ? "created" : "updated")} TLS secret {secretRef}.", true));
+                // server side apply creates or updates only the fields given; force takes them over from other field managers such as kubectl
+                var applyPath = $"{SecretPath(settings.Namespace, settings.SecretName)}?fieldManager={FieldManager}&force=true";
+
+                if (upToDate)
+                {
+                    results.Add(new ActionResult($"Kubernetes: secret {secretRef} is already up to date. Restarting the workloads an earlier run did not restart for this certificate.", true));
+                }
+                else
+                {
+                    log?.Information($"Kubernetes: {(secret == null ? "creating" : "updating")} TLS secret {secretRef}");
+
+                    var written = await api.Send(HttpMethod.Patch, applyPath, SecretToApply(workloadsRestarted: false), "application/apply-patch+yaml", cancellationToken);
+                    if (!written.IsSuccess)
+                    {
+                        results.Add(new ActionResult($"Kubernetes: could not {(secret == null ? "create" : "update")} secret {secretRef}: {written.Error}", false));
+                        return results;
+                    }
+
+                    results.Add(new ActionResult($"Kubernetes: {(secret == null ? "created" : "updated")} TLS secret {secretRef}.", true));
+                }
 
                 var restartedAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
                 foreach (var workload in settings.Workloads)
@@ -305,6 +337,18 @@ namespace Certify.Providers.DeploymentTasks
                     results.Add(restarted.IsSuccess
                         ? new ActionResult($"Kubernetes: restarted {workload.Display}.", true)
                         : new ActionResult($"Kubernetes: the secret was updated, but {workload.Display} could not be restarted: {(restarted.Status == HttpStatusCode.NotFound ? $"there is no {workload.Display} in namespace {settings.Namespace}." : restarted.Error)} Restart it yourself to use the new certificate.", false));
+                }
+
+                if (settings.Workloads.Any() && results.All(r => r.IsSuccess))
+                {
+                    // every workload restarted, so record it: the same secret is applied again with the restart annotation
+                    var recorded = await api.Send(HttpMethod.Patch, applyPath, SecretToApply(workloadsRestarted: true), "application/apply-patch+yaml", cancellationToken);
+                    if (!recorded.IsSuccess)
+                    {
+                        var msg = $"Kubernetes: the workloads were restarted, but that could not be recorded on secret {secretRef}, so the next run restarts them again: {recorded.Error}";
+                        log?.Warning(msg);
+                        results.Add(new ActionResult(msg, true) { IsWarning = true });
+                    }
                 }
 
                 return results;

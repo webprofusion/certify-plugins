@@ -145,6 +145,29 @@ namespace Certify.Tests.DeploymentTaskTests
         }
 
         [TestMethod, TestCategory("KubernetesSecret")]
+        public async Task RestartWhichFailedIsMadeByTheNextRun()
+        {
+            var failed = await Execute(workloads: "web");
+            Assert.IsTrue(failed.Any(r => !r.IsSuccess), Messages(failed));
+
+            var web = _k8s.AddWorkload(Namespace, "deployment", "web");
+
+            var results = await Execute(workloads: "web");
+
+            Assert.IsTrue(results.All(r => r.IsSuccess), Messages(results));
+            StringAssert.Contains(results[0].Message, "is already up to date. Restarting the workloads");
+            Assert.AreEqual("Kubernetes: restarted deployment/web.", results[1].Message);
+            Assert.IsNotNull((string)web["spec"]["template"]["metadata"]["annotations"]["kubectl.kubernetes.io/restartedAt"]);
+
+            var patches = _k8s.Requests.Count(r => r.Method == "PATCH");
+
+            var again = await Execute(workloads: "web");
+
+            StringAssert.Contains(again.Single().Message, "is already up to date.");
+            Assert.AreEqual(patches, _k8s.Requests.Count(r => r.Method == "PATCH"), "Once every workload has restarted for the certificate, nothing more is done");
+        }
+
+        [TestMethod, TestCategory("KubernetesSecret")]
         public async Task ServerWithPathIsUsed()
         {
             var results = await Execute(server: _k8s.Address + "/k8s/clusters/c-abc12");
