@@ -435,7 +435,17 @@ namespace Tests.Plugin.CertificateManagers
             File.WriteAllText(Path.Combine(_root, "renewal-hooks", "deploy", "01-reload.sh"), "#!/bin/sh\n");
             File.WriteAllText(Path.Combine(_root, "renewal-hooks", "deploy", "README"), "certbot's own readme\n");
             File.WriteAllText(Path.Combine(_root, "renewal-hooks", "deploy", ".hidden"), "");
+            File.WriteAllText(Path.Combine(_root, "renewal-hooks", "deploy", "01-reload.sh~"), "an editor's backup, which certbot does not run");
             File.WriteAllText(Path.Combine(_root, "renewal-hooks", "pre", "stop.sh"), "#!/bin/sh\n");
+
+            if (!OperatingSystem.IsWindows())
+            {
+                // certbot only runs the executable files in its hook folders
+                foreach (var hook in Directory.GetFiles(Path.Combine(_root, "renewal-hooks"), "*", SearchOption.AllDirectories))
+                {
+                    File.SetUnixFileMode(hook, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                }
+            }
 
             var (_, plan) = await PreviewLineage("""
                 authenticator = standalone

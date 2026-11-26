@@ -845,11 +845,25 @@ namespace Certify.Plugin.CertificateManagers.Providers.Certbot
                 }
 
                 // certbot runs the scripts in its renewal-hooks folders for every certificate
+                // certbot runs the executable files in these folders, leaving out editor backups (its hooks.list_hooks)
+                static bool IsDirectoryHook(string file)
+                {
+                    var name = Path.GetFileName(file);
+
+                    if (name.StartsWith('.') || name.StartsWith("README", StringComparison.OrdinalIgnoreCase) || name.EndsWith('~'))
+                    {
+                        return false;
+                    }
+
+                    return OperatingSystem.IsWindows()
+                        || (File.GetUnixFileMode(file) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
+                }
+
                 foreach (var stage in new[] { "deploy", "post", "pre" })
                 {
                     var folder = Path.Combine(_tool._settingsPath, "renewal-hooks", stage);
                     var scripts = Directory.Exists(folder)
-                        ? Directory.GetFiles(folder).Where(f => !Path.GetFileName(f).StartsWith('.') && !Path.GetFileName(f).StartsWith("README", StringComparison.OrdinalIgnoreCase)).OrderBy(f => f).ToList()
+                        ? Directory.GetFiles(folder).Where(IsDirectoryHook).OrderBy(f => f).ToList()
                         : [];
 
                     foreach (var script in scripts)
