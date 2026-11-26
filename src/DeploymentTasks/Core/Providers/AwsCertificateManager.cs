@@ -189,7 +189,7 @@ namespace Certify.Providers.DeploymentTasks
                     existing = found == null ? null : await Describe(client, found, cancellationToken);
                 }
 
-                if (existing != null && keyAlgorithm != null && existing.KeyAlgorithm != keyAlgorithm)
+                if (existing != null && keyAlgorithm != null && !SameKeyAlgorithm(existing.KeyAlgorithm?.Value, keyAlgorithm))
                 {
                     results.Add(new ActionResult($"AWS Certificate Manager: certificate {existing.CertificateArn} has an {DisplayName(existing.KeyAlgorithm)} key, but the new certificate has an {DisplayName(keyAlgorithm)} key. ACM can't change the key type of a certificate when it is re-imported. Change the key type of the managed certificate back to {DisplayName(existing.KeyAlgorithm)}, or import the certificate as a new ACM certificate by setting a new Certificate ARN or removing the '{ManagedCertificateTag}' tag from the existing one, then move the resources using it over.", false));
                     return results;
@@ -380,13 +380,23 @@ namespace Certify.Providers.DeploymentTasks
             };
         }
 
-        private static string DisplayName(string keyAlgorithm) => keyAlgorithm switch
+        private static string DisplayName(string keyAlgorithm) => NormaliseKeyAlgorithm(keyAlgorithm) switch
         {
             "EC_prime256v1" => "EC P-256",
             "EC_secp384r1" => "EC P-384",
             "EC_secp521r1" => "EC P-521",
-            _ => keyAlgorithm?.Replace('_', ' ')
+            var name => name?.Replace('_', ' ')
         };
+
+        /// <summary>
+        /// Whether two ACM key algorithm names are the same key type. ACM's API reference lists the names with underscores
+        /// (RSA_2048) while its example responses show hyphens (RSA-2048), so they are compared however they are written:
+        /// taking one form for a different key type would refuse every re-import
+        /// </summary>
+        internal static bool SameKeyAlgorithm(string a, string b) =>
+            string.Equals(NormaliseKeyAlgorithm(a), NormaliseKeyAlgorithm(b), StringComparison.OrdinalIgnoreCase);
+
+        private static string NormaliseKeyAlgorithm(string keyAlgorithm) => keyAlgorithm?.Replace('-', '_');
 
         /// <summary>
         /// ACM shows serial numbers as colon separated hex bytes, e.g. 03:a1:...

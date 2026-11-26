@@ -174,6 +174,32 @@ namespace Certify.Tests.DeploymentTaskTests
         }
 
         [TestMethod, TestCategory("AwsCertificateManager")]
+        [DataRow("RSA_2048", DisplayName = "Described with an underscore")]
+        [DataRow("RSA_2048", true, DisplayName = "Described with a hyphen")]
+        public async Task SameKeyTypeIsReimportedHoweverAcmWritesIt(string keyAlgorithm, bool hyphenated = false)
+        {
+            _acm.HyphenatedKeyAlgorithms = hyphenated;
+            var target = _acm.Add(OtherCert(), keyAlgorithm: keyAlgorithm);
+
+            var results = await Execute(arn: target.Arn);
+
+            Assert.IsTrue(results.All(r => r.IsSuccess), Messages(results));
+            StringAssert.Contains(results.Last().Message, $"re-imported certificate {target.Arn}");
+        }
+
+        [TestMethod, TestCategory("AwsCertificateManager")]
+        public async Task KeyTypeChangeIsRefusedWhenDescribedWithAHyphen()
+        {
+            _acm.HyphenatedKeyAlgorithms = true;
+            var target = _acm.Add(OtherCert(), keyAlgorithm: "EC_prime256v1");
+
+            var results = await Execute(arn: target.Arn);
+
+            StringAssert.Contains(results.Single(r => !r.IsSuccess).Message, "has an EC P-256 key, but the new certificate has an RSA 2048 key");
+            Assert.IsFalse(_acm.Requests.Any(r => _acm.Operation(r) == "ImportCertificate"));
+        }
+
+        [TestMethod, TestCategory("AwsCertificateManager")]
         public async Task UpToDateCertificateIsNotReimported()
         {
             var current = _acm.Add(LeafPem(), tags: new() { [AwsCertificateManager.ManagedCertificateTag] = _managedCert.Id });
@@ -324,6 +350,12 @@ namespace Certify.Tests.DeploymentTaskTests
             public string Address => _server.Address;
             public int PageSize { get; set; } = 1000;
             public bool DenyImport { get; set; }
+
+            /// <summary>
+            /// Describe certificates with key algorithms written as ACM's example responses show them (RSA-2048), where its
+            /// API reference lists them with underscores (RSA_2048)
+            /// </summary>
+            public bool HyphenatedKeyAlgorithms { get; set; }
             public string RejectImport { get; set; }
 
             public FakeAcm()
@@ -413,7 +445,7 @@ namespace Certify.Tests.DeploymentTaskTests
                                     ["CertificateArn"] = described.Arn,
                                     ["DomainName"] = described.DomainName,
                                     ["Type"] = described.Type,
-                                    ["KeyAlgorithm"] = described.KeyAlgorithm,
+                                    ["KeyAlgorithm"] = HyphenatedKeyAlgorithms ? described.KeyAlgorithm.Replace('_', '-') : described.KeyAlgorithm,
                                     ["Serial"] = string.Join(":", Convert.FromHexString(described.Serial).Select(b => b.ToString("x2"))),
                                     ["InUseBy"] = new JsonArray(Enumerable.Range(1, described.InUseBy).Select(i => (JsonNode)$"arn:aws:elasticloadbalancing:{Region}:123456789012:loadbalancer/app/lb{i}/1").ToArray())
                                 }
