@@ -424,7 +424,10 @@ $command = {PowerShellQuote(command)}
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 if ($IsLinux -or $IsMacOS) {{
     $psi.FileName = '/bin/sh'
-    $psi.Arguments = '-c ""' + $command.Replace('\', '\\').Replace('""', '\""') + '""'
+    # as separate arguments: joined into one string, backslashes in the command would need the escaping of a Windows
+    # command line, which is not what the shell reads
+    $psi.ArgumentList.Add('-c')
+    $psi.ArgumentList.Add($command)
 }} else {{
     $psi.FileName = 'cmd.exe'
     $psi.Arguments = '/c ' + $command
