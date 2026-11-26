@@ -727,6 +727,15 @@ namespace Certify.Plugin.CertificateManagers.Providers.AcmeSh
                     });
                 }
 
+                // a reload command or renew hook is given all four files, whether or not acme.sh installed them anywhere
+                if (Get("Le_ReloadCmd") != null || Get("Le_RenewHook") != null)
+                {
+                    foreach (var (type, path) in CommandFilePaths().Where(p => !output.Settings.ContainsKey(p.Key)))
+                    {
+                        output.Settings[type] = path;
+                    }
+                }
+
                 Description.Outputs.Add(output);
             }
 
@@ -764,6 +773,19 @@ namespace Certify.Plugin.CertificateManagers.Providers.AcmeSh
                 }
             }
 
+            /// <summary>
+            /// Where each file acme.sh gives its reload command and renew hook is written here, by export type. acme.sh
+            /// gives them its own copies, which stop being updated at cut over and go when the source is removed, so a file
+            /// acme.sh did not also install somewhere is kept as a copy by this instance instead
+            /// </summary>
+            private Dictionary<string, string> CommandFilePaths()
+            {
+                var real = RealPaths(_entry);
+
+                return new[] { ("pemcrt", "cert"), ("pemkey", "key"), ("pemintermediates", "ca"), ("pemcrtpartialchain", "fullchain") }
+                    .ToDictionary(f => f.Item1, f => real.GetValueOrDefault(f.Item1) ?? MigrationScripts.PlannedPath("acme.sh", _entry.Folder.Name, f.Item2, ".pem"));
+            }
+
             private void AddCommand(int index, string title, string command, string description, bool withPaths)
             {
                 var installation = new SourceInstallation { Kind = SourceInstallationKinds.Script, SourceName = title };
@@ -773,20 +795,21 @@ namespace Certify.Plugin.CertificateManagers.Providers.AcmeSh
                 static string Literal(string value) => $"'{value.Replace("'", "''")}'";
 
                 var real = RealPaths(_entry);
+                var files = CommandFilePaths();
                 var environment = withPaths
                     ? new[]
                     {
-                        ("CERT_PATH", Literal(real.GetValueOrDefault("pemcrt") ?? FolderFile($"{Domain}.cer"))),
-                        ("CERT_KEY_PATH", Literal(real.GetValueOrDefault("pemkey") ?? FolderFile($"{Domain}.key"))),
-                        ("CA_CERT_PATH", Literal(real.GetValueOrDefault("pemintermediates") ?? FolderFile("ca.cer"))),
-                        ("CERT_FULLCHAIN_PATH", Literal(real.GetValueOrDefault("pemcrtpartialchain") ?? FolderFile("fullchain.cer"))),
+                        ("CERT_PATH", Literal(files["pemcrt"])),
+                        ("CERT_KEY_PATH", Literal(files["pemkey"])),
+                        ("CA_CERT_PATH", Literal(files["pemintermediates"])),
+                        ("CERT_FULLCHAIN_PATH", Literal(files["pemcrtpartialchain"])),
                         ("Le_Domain", Literal(Domain))
                     }
                     : [];
 
                 if (withPaths && real.Count < 4)
                 {
-                    installation.Notes.Add($"Paths {Tool} did not install the certificate to are given as {Tool}'s own copies, which are no longer updated.");
+                    installation.Notes.Add($"Paths {Tool} did not install the certificate to are given as copies this instance writes before the command runs ({string.Join(", ", files.Where(f => !real.ContainsKey(f.Key)).Select(f => f.Value))}), as {Tool}'s own copies are no longer updated.");
                 }
 
                 installation.SecretSettings[SourceSettingNames.ScriptWrapper] = Secrets.Add($"{_entry.Folder.Name}:install{index}", $"wrapper for {command}", false, () =>

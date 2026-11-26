@@ -107,7 +107,11 @@ namespace Tests.Plugin.CertificateManagers
             Assert.AreEqual("zone-1", await ResolveInlineParameter(manager, plan, challenge, "zoneid"), "The saved zone is read at import too");
 
             Assert.IsTrue(item.PostRequestTasks!.All(t => t.ChallengeProvider == StandardAuthTypes.STANDARD_AUTH_LOCAL), "Migrated tasks run on this instance, as a task added in the UI does: the export task writes nothing without it");
-            Assert.AreEqual(3, item.PostRequestTasks!.Count(t => t.TaskTypeId == ExportTask), "The installed files are written where acme.sh installed them");
+            var exported = item.PostRequestTasks!.Where(t => t.TaskTypeId == ExportTask).ToDictionary(t => t.Parameters.Single(p => p.Key == "type").Value, t => t.Parameters.Single(p => p.Key == "path").Value);
+            Assert.AreEqual(4, exported.Count, "The installed files are written where acme.sh installed them, and the one it did not install is kept as a copy for the reload command");
+            Assert.AreEqual(Path.Combine(installed, "cert.pem"), exported["pemcrt"]);
+            Assert.IsFalse(exported["pemintermediates"].StartsWith(_root, StringComparison.OrdinalIgnoreCase), "CA_CERT_PATH is not left pointing at acme.sh's own copy, which is no longer updated after cut over");
+            StringAssert.EndsWith(exported["pemintermediates"], "-ca.pem");
             Assert.AreEqual(1, item.PostRequestTasks!.Count(t => t.TaskTypeId == PowerShellTask), "The reload command runs after renewal");
             StringAssert.Contains(JsonSerializer.Serialize(plan.Findings), reload, "The base64 encoded command is decoded");
             AssertAssumption(plan, "Paths acme.sh did not install the certificate to");
@@ -395,13 +399,14 @@ namespace Tests.Plugin.CertificateManagers
 
             AssertImportsWithoutSecrets(plan);
             Assert.AreEqual(2, plan.ProposedItem!.PostRequestTasks!.Count(t => t.TaskTypeId == PowerShellTask), "The renew and post hooks run after renewal");
-            Assert.AreEqual(0, plan.ProposedItem.PostRequestTasks!.Count(t => t.TaskTypeId == ExportTask), "Nothing was installed");
+            Assert.AreEqual(4, plan.ProposedItem.PostRequestTasks!.Count(t => t.TaskTypeId == ExportTask && t.Parameters.Any(p => p.Key == "path" && !p.Value.StartsWith(_root, StringComparison.OrdinalIgnoreCase))),
+                "The renew hook is given the four files as copies kept here, as acme.sh's own are no longer updated");
 
             AssertAssumption(plan, "The pre hook \"systemctl stop nginx\"");
             AssertAssumption(plan, "deploy hook haproxy");
             AssertAssumption(plan, "deploy hook docker");
             AssertAssumption(plan, "not installed anywhere");
-            AssertAssumption(plan, "own copies, which are no longer updated");
+            AssertAssumption(plan, "are given as copies this instance writes before the command runs");
         }
 
         [TestMethod]

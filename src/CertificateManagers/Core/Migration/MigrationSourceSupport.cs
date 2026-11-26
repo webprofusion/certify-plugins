@@ -390,14 +390,32 @@ namespace Certify.Plugin.CertificateManagers.Migration
     {
         public static string WrapperPath(string tool, string itemName, string name, string extension)
         {
-            var folder = Path.Combine(EnvironmentUtil.EnsuredAppDataPath(), "scripts", "migrated");
-            Directory.CreateDirectory(folder);
+            var path = PlannedPath(tool, itemName, name, extension);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+
+            return path;
+        }
+
+        /// <summary>
+        /// The path <see cref="WrapperPath"/> gives, without creating its folder, for a preview to name a file which
+        /// is only written later
+        /// </summary>
+        public static string PlannedPath(string tool, string itemName, string name, string extension)
+        {
+            var folder = Path.Combine(EnvironmentUtil.EnsuredAppDataPath(skipCreation: true), "scripts", "migrated");
 
             var safeName = string.Concat($"{tool}-{itemName}-{name}".Select(c => char.IsLetterOrDigit(c) || c is '-' or '.' or '_' ? c : '_'));
             return Path.Combine(folder, safeName + extension);
         }
 
         private static string PowerShellQuote(string? value) => $"'{(value ?? "").Replace("'", "''")}'";
+
+        /// <summary>
+        /// Text for a one line comment. A header which quotes a source's command would otherwise carry the command's
+        /// line breaks into the script, where the lines after the first are no longer a comment
+        /// </summary>
+        private static string SingleLine(string? text) =>
+            string.Join(" ", (text ?? "").Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(l => l.Trim()));
 
         /// <summary>
         /// A PowerShell deployment task script which runs a shell command (cmd on Windows, sh elsewhere) after each
@@ -410,13 +428,6 @@ namespace Certify.Plugin.CertificateManagers.Migration
 
             var content = $@"# {SingleLine(header)}
 param($result)
-        /// <summary>
-        /// Text for a one line comment. A header which quotes a source's command would otherwise carry the command's
-        /// line breaks into the script, where the lines after the first are no longer a comment
-        /// </summary>
-        private static string SingleLine(string? text) =>
-            string.Join(" ", (text ?? "").Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(l => l.Trim()));
-
 
 $item = $result.ManagedItem
 $command = {PowerShellQuote(command)}
