@@ -106,6 +106,7 @@ namespace Tests.Plugin.CertificateManagers
             StringAssert.Contains(draft.Title, AccountConf, "A setting saved in account.conf, which other certificates use, is named as the credential's origin");
             Assert.AreEqual("zone-1", await ResolveInlineParameter(manager, plan, challenge, "zoneid"), "The saved zone is read at import too");
 
+            Assert.IsTrue(item.PostRequestTasks!.All(t => t.ChallengeProvider == StandardAuthTypes.STANDARD_AUTH_LOCAL), "Migrated tasks run on this instance, as a task added in the UI does: the export task writes nothing without it");
             Assert.AreEqual(3, item.PostRequestTasks!.Count(t => t.TaskTypeId == ExportTask), "The installed files are written where acme.sh installed them");
             Assert.AreEqual(1, item.PostRequestTasks!.Count(t => t.TaskTypeId == PowerShellTask), "The reload command runs after renewal");
             StringAssert.Contains(JsonSerializer.Serialize(plan.Findings), reload, "The base64 encoded command is decoded");

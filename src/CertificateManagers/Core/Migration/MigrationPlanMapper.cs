@@ -1101,6 +1101,10 @@ namespace Certify.Plugin.CertificateManagers.Migration
             _item.PostRequestTasks!.Add(task);
 
             if (!_context.DeploymentProviders.Any(d => d.Id == taskTypeId))
+
+                // where the task runs, as a task added in the UI has: without it tasks which act by target type (the
+                // certificate export) do nothing
+                ChallengeProvider = StandardAuthTypes.STANDARD_AUTH_LOCAL,
             {
                 Add($"task-{Slug(taskTypeId)}", ExternalMigrationFindingLevel.Blocker, "Deployment", "Deployment task not available",
                     $"The deployment task {taskTypeId} is not available on this instance.");
