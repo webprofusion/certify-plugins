@@ -268,6 +268,16 @@ namespace Certify.Providers.DeploymentTasks
                         .Where(f => f != null && f != certFile && f != keyFile && IsUploadedFile(fileBase, f))
                         .ToList();
 
+                    if (!settings.SaveConfig && previousFiles.Any())
+                    {
+                        // the configuration was not saved, so the saved configuration may still refer to the previous files
+                        // and would fail to load them after a restart if they were removed
+                        var msg = $"NetScaler: left the previous files ({string.Join(", ", previousFiles)}) in {SslFolder}, as this task does not save the configuration and the saved configuration may still use them. Remove them once the configuration has been saved.";
+                        log?.Information(msg);
+                        results.Add(new ActionResult(msg, true));
+                        previousFiles.Clear();
+                    }
+
                     foreach (var file in previousFiles)
                     {
                         var delete = await client.DeleteFile(file, cancellationToken);

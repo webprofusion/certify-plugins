@@ -188,6 +188,19 @@ namespace Certify.Tests.DeploymentTaskTests
         }
 
         [TestMethod, TestCategory("NetScaler")]
+        public async Task PreviousFilesAreKeptWhenConfigIsNotSaved()
+        {
+            AddExistingPair("www_example_com", OldCertFile, OldKeyFile);
+
+            var results = await Execute("www_example_com", saveConfig: "false");
+
+            Assert.IsTrue(results.All(r => r.IsSuccess), Messages(results));
+            Assert.AreNotEqual(OldCertFile, _ns.CertKeys["www_example_com"].Cert);
+            Assert.IsTrue(_ns.Files.ContainsKey(OldCertFile) && _ns.Files.ContainsKey(OldKeyFile), "the saved configuration may still use the previous files");
+            Assert.IsTrue(results.Any(r => r.Message.Contains("left the previous files")), Messages(results));
+        }
+
+        [TestMethod, TestCategory("NetScaler")]
         public async Task SaveFailureIsError()
         {
             _ns.SaveError = "Operation not permitted";
