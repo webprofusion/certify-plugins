@@ -544,7 +544,11 @@ namespace Certify.Providers.DeploymentTasks
                         return new SonicOsResult(false, response.StatusCode, message, null);
                     }
 
-                    throw new SonicOsApiException($"unexpected response to '{path}' (HTTP {(int)response.StatusCode}). Check the SonicWall Address is the management address, including the management HTTPS port.");
+                    // the legacy certificate import carries the PFX passphrase in its path
+                    var passwordAt = path.IndexOf("/password/", StringComparison.Ordinal);
+                    var shownPath = passwordAt < 0 ? path : path[..passwordAt] + "/password/***";
+
+                    throw new SonicOsApiException($"unexpected response to '{shownPath}' (HTTP {(int)response.StatusCode}). Check the SonicWall Address is the management address, including the management HTTPS port.");
                 }
 
                 var failed = (json as JsonObject)?["status"]?["success"] is JsonValue success && success.TryGetValue<bool>(out var ok) && !ok;
