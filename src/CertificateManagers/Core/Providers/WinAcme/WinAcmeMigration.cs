@@ -194,10 +194,13 @@ namespace Certify.Plugin.CertificateManagers.Providers.WinAcme
             }
 
             var reader = new RenewalReader(this, entry);
-            reader.Describe();
+            var description = reader.Describe();
 
             manifest.FilesToDelete.Add(entry.File.FullName);
-            manifest.FilesToDelete.AddRange(reader.FindCacheFiles().Select(f => f.FullName));
+
+            var (cacheFiles, keptCacheFiles) = reader.FindRemovableCacheFiles(GetOtherRenewalIds(entry), description);
+            manifest.FilesToDelete.AddRange(cacheFiles.Select(f => f.FullName));
+            manifest.Kept.AddRange(keptCacheFiles);
 
             manifest.Kept.Add($"{ProviderTitle}'s ACME account, settings, validation.json and secrets.json, which other renewals may use");
             manifest.Kept.Add($"The {ProviderTitle} scheduled task, which renews any other renewals");
@@ -210,6 +213,16 @@ namespace Certify.Plugin.CertificateManagers.Providers.WinAcme
 
             return manifest;
         }
+
+        /// <summary>
+        /// Ids of the tool's other renewals, active or disabled, from their file names
+        /// </summary>
+        private List<string> GetOtherRenewalIds(RenewalEntry entry) =>
+            new DirectoryInfo(_settingsPath).GetFiles($"*{RenewalFileSuffix}*", SearchOption.AllDirectories)
+                .Select(f => f.Name[..f.Name.IndexOf(RenewalFileSuffix, StringComparison.OrdinalIgnoreCase)])
+                .Where(id => !id.Equals(entry.Renewal.Id, StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
         public async Task<SourceChangeResult> RemoveSourceItem(string itemId, SourceRemovalManifest manifest)
         {
@@ -1804,6 +1817,57 @@ if ($process.ExitCode -ne 0) {{ throw ""$script exited with code $($process.Exit
                             };
                         }
                         finally
+            /// <summary>
+            /// The cached files which removing the renewal deletes, with a note for any left in place. Cached files are
+            /// found by the renewal id they start with, so a file is left where that does not show it is this renewal's:
+            /// one named for another renewal whose longer id starts with this id (web-api-... against web), and every
+            /// file when the cache folder is also a folder the renewal's stores export certificate files to
+            /// </summary>
+            internal (List<FileInfo> Files, List<string> Kept) FindRemovableCacheFiles(IEnumerable<string> otherRenewalIds, SourceRenewalDescription description)
+            {
+                var files = FindCacheFiles();
+                var kept = new List<string>();
+
+                if (files.Count == 0)
+                {
+                    return (files, kept);
+                }
+
+                static string? Normalise(string? folder)
+                {
+                    try
+                    {
+                        return string.IsNullOrWhiteSpace(folder) ? null : Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    }
+                    catch (Exception)
+                    {
+                        return null;
+                    }
+                }
+
+                var cacheFolder = Normalise(CacheFolder.FullName);
+
+                if (description.Outputs.Any(o => string.Equals(Normalise(o.Settings.GetValueOrDefault(SourceSettingNames.Path)), cacheFolder, StringComparison.OrdinalIgnoreCase)))
+                {
+                    kept.Add($"The cached files in {cacheFolder}, as certificate files are exported to the same folder and cannot be told apart from them");
+                    return ([], kept);
+                }
+
+                var id = Renewal.Id!;
+                var longerIds = otherRenewalIds.Where(other => other.Length > id.Length && other.StartsWith(id, StringComparison.OrdinalIgnoreCase)).ToList();
+
+                var othersFiles = files
+                    .Where(f => longerIds.Any(other => f.Name.StartsWith(other + "-", StringComparison.OrdinalIgnoreCase) || f.Name.StartsWith(other + ".", StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
+
+                if (othersFiles.Count > 0)
+                {
+                    kept.Add($"{othersFiles.Count} cached file{(othersFiles.Count == 1 ? "" : "s")} named for another renewal whose id starts with {id}");
+                }
+
+                return (files.Except(othersFiles).ToList(), kept);
+            }
+
                         {
                             foreach (var c in collection)
                             {

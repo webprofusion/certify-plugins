@@ -252,6 +252,31 @@ namespace Tests.Plugin.CertificateManagers
         }
 
         [TestMethod]
+        public async Task SourceRemovalLeavesCacheFilesOfARenewalWithALongerId()
+        {
+            WriteRenewal("cf", """{ "Plugin": "e45d62b9-f9a8-441e-b95f-c5ee0dcd8040" }""");
+            WriteRenewal("cf-api", """{ "Plugin": "e45d62b9-f9a8-441e-b95f-c5ee0dcd8040" }""");
+
+            var cache = Path.Combine(_server, "Certificates");
+            Directory.CreateDirectory(cache);
+            File.WriteAllText(Path.Combine(cache, "cf-main-abc.pfx"), "x");
+            File.WriteAllText(Path.Combine(cache, "cf-api-main-abc.pfx"), "x");
+
+            var manager = await GetManager();
+            Assert.IsTrue((await manager.DisableSourceItem(ItemId)).IsSuccess);
+
+            var manifest = await manager.PlanSourceRemoval(ItemId);
+
+            Assert.IsNull(manifest.BlockedReason);
+            CollectionAssert.AreEquivalent(new[] { Path.Combine(_server, "cf.renewal.json") + DisabledSuffix, Path.Combine(cache, "cf-main-abc.pfx") }, manifest.FilesToDelete,
+                "A file named for the renewal cf-api is not one of cf's, though it starts with cf-");
+            Assert.IsTrue(manifest.Kept.Any(k => k.Contains("another renewal")), string.Join("; ", manifest.Kept));
+
+            Assert.IsTrue((await manager.RemoveSourceItem(ItemId, manifest)).IsSuccess);
+            Assert.IsTrue(File.Exists(Path.Combine(cache, "cf-api-main-abc.pfx")));
+        }
+
+        [TestMethod]
         public async Task SourceIsDisabledRestoredAndRemoved()
         {
             WriteRenewal("cf", """{ "Plugin": "e45d62b9-f9a8-441e-b95f-c5ee0dcd8040" }""");
