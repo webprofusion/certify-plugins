@@ -481,6 +481,12 @@ namespace Certify.Plugin.CertificateManagers.Providers.AcmeSh
 
             private void DescribeValidation(string method, List<string>? scope, List<string> identifiers)
             {
+                // nginx mode is saved as "nginx:", followed by the config file it was told to use if any
+                if (method.StartsWith("nginx:", StringComparison.Ordinal))
+                {
+                    method = "nginx";
+                }
+
                 var validation = new SourceValidation { Identifiers = scope, SourceName = method };
 
                 switch (method)

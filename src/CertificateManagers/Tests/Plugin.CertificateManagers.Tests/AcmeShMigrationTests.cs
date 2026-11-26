@@ -405,6 +405,15 @@ namespace Tests.Plugin.CertificateManagers
         }
 
         [TestMethod]
+        public async Task AcmeShNginxModeIsNotReadAsAWebRoot()
+        {
+            var (_, plan) = await PreviewDomain("Le_Webroot='nginx:/etc/nginx/conf.d/site.conf'");
+
+            StringAssert.Contains(JsonSerializer.Serialize(plan.Findings), "through nginx", "acme.sh saves nginx mode as nginx: followed by the config file");
+            Assert.IsFalse(JsonSerializer.Serialize(plan.ProposedItem).Contains("nginx:"), "The saved value is a mode, not a folder to write challenge files to");
+        }
+
+        [TestMethod]
         public async Task AcmeShEveryInstalledFileIsWritten()
         {
             var installed = Path.Combine(_root, "installed");
