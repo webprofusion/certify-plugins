@@ -956,6 +956,14 @@ namespace Certify.Plugin.CertificateManagers.Migration
 
                         settings.TryGetValue(SourceSettingNames.Script, out var script);
 
+                        // a wrapper which cannot be written (the script was not found) would leave a task which only fails
+                        // at the first renewal after cut over
+                        if (_source.Secrets.FirstOrDefault(s => s.Key == wrapper) is { IsReadable: false } unreadableWrapper)
+                        {
+                            Add(key, ExternalMigrationFindingLevel.Blocker, "Installation", "Installation script", $"The script {script} cannot be run from here: {unreadableWrapper.Reason}.");
+                            return false;
+                        }
+
                         AddTask(MigrationCatalogue.TaskPowerShell, $"Run {System.IO.Path.GetFileName(script)}",
                             ("scriptpath", InlineDraft(wrapper, $"Wrapper for {script}")), ("inputresult", "true"));
 
@@ -1093,6 +1101,10 @@ namespace Certify.Plugin.CertificateManagers.Migration
                 Id = Guid.NewGuid().ToString(),
                 TaskTypeId = taskTypeId,
                 TaskName = name,
+
+                // where the task runs, as a task added in the UI has: without it tasks which act by target type (the
+                // certificate export) do nothing
+                ChallengeProvider = StandardAuthTypes.STANDARD_AUTH_LOCAL,
                 TaskTrigger = TaskTriggerType.ON_SUCCESS,
                 IsFatalOnError = true,
                 Parameters = parameters.Where(p => p.Value != null).Select(p => new ProviderParameterSetting(p.Key, p.Value!)).ToList()
@@ -1101,10 +1113,6 @@ namespace Certify.Plugin.CertificateManagers.Migration
             _item.PostRequestTasks!.Add(task);
 
             if (!_context.DeploymentProviders.Any(d => d.Id == taskTypeId))
-
-                // where the task runs, as a task added in the UI has: without it tasks which act by target type (the
-                // certificate export) do nothing
-                ChallengeProvider = StandardAuthTypes.STANDARD_AUTH_LOCAL,
             {
                 Add($"task-{Slug(taskTypeId)}", ExternalMigrationFindingLevel.Blocker, "Deployment", "Deployment task not available",
                     $"The deployment task {taskTypeId} is not available on this instance.");

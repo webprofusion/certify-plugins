@@ -1275,6 +1275,9 @@ namespace Certify.Plugin.CertificateManagers.Providers.WinAcme
                 var common = Option(options, "Script");
                 var create = Option(options, "CreateScript") ?? common;
                 var delete = Option(options, "DeleteScript") ?? common;
+
+                create = string.IsNullOrWhiteSpace(create) ? create : ResolveScriptPath(create);
+                delete = string.IsNullOrWhiteSpace(delete) ? delete : ResolveScriptPath(delete);
                 var createArgs = Option(options, "CreateScriptArguments") ?? "create {Identifier} {RecordName} {Token}";
                 var deleteArgs = Option(options, "DeleteScriptArguments") ?? "delete {Identifier} {RecordName} {Token}";
 
@@ -1320,6 +1323,39 @@ namespace Certify.Plugin.CertificateManagers.Providers.WinAcme
                 var folder = Path.Combine(EnvironmentUtil.EnsuredAppDataPath(), "scripts", "migrated");
                 Directory.CreateDirectory(folder);
                 return Path.Combine(folder, $"{_tool.ClientName}-{Renewal.Id}-{name}{extension}");
+            }
+
+            /// <summary>
+            /// A script path as the source would find it: environment variables are expanded, and a relative path is taken
+            /// from the tool's program folder, which is where its scheduled task runs from
+            /// </summary>
+            private string ResolveScriptPath(string script)
+            {
+                var expanded = Environment.ExpandEnvironmentVariables(script.Trim());
+
+                try
+                {
+                    if (Path.IsPathRooted(expanded))
+                    {
+                        return expanded;
+                    }
+
+                    foreach (var programFolder in _tool.FindScheduledProgramFolders())
+                    {
+                        var candidate = Path.GetFullPath(Path.Combine(programFolder, expanded));
+
+                        if (File.Exists(candidate))
+                        {
+                            return candidate;
+                        }
+                    }
+                }
+                catch (Exception exp) when (exp is ArgumentException || exp is NotSupportedException || exp is PathTooLongException)
+                {
+                    // not a usable path, which the check for the script then reports
+                }
+
+                return expanded;
             }
 
             /// <summary>
@@ -1534,6 +1570,7 @@ namespace Certify.Plugin.CertificateManagers.Providers.WinAcme
                 }
 
                 _d.Installations.Add(installation);
+                            script = string.IsNullOrWhiteSpace(script) ? script : ResolveScriptPath(script);
             }
 
             /// <summary>
