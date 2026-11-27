@@ -111,7 +111,7 @@ namespace Certify.Datastore.Postgres
 
             if (!inUse)
             {
-                _log?.Warning("Deleting stored credential ", storageKey);
+                _log?.Warning("Deleting stored credential {storageKey}", storageKey);
 
                 using (await _dbMutex.Acquire().ConfigureAwait(false))
                 {

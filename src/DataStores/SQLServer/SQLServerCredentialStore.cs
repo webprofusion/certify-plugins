@@ -109,7 +109,7 @@ namespace Certify.Datastore.SQLServer
 
             if (!inUse)
             {
-                _log?.Warning("Deleting stored credential ", storageKey);
+                _log?.Warning("Deleting stored credential {storageKey}", storageKey);
 
                 using (await _dbMutex.Acquire().ConfigureAwait(false))
                 {
