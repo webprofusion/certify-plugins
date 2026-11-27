@@ -121,13 +121,13 @@ namespace Certify.Plugin.CertificateManagers.Migration
 
             if (match == null)
             {
-                Add("ca", ExternalMigrationFindingLevel.Blocker, "Certificate Authority", "Certificate authority not configured",
-                    $"The ACME server {endpointText} does not match a certificate authority on this instance. Add it as a custom certificate authority, then preview again.");
+                MapOtherCertificateAuthority(endpointText);
                 return;
             }
 
             _item.CertificateAuthorityId = match.Value.CertificateAuthorityId;
             _item.UseStagingMode = match.Value.IsStaging;
+            _plan.SourceCertificateAuthorityId = match.Value.CertificateAuthorityId;
 
             var caTitle = _context.CertificateAuthorities.FirstOrDefault(c => c.Id == match.Value.CertificateAuthorityId)?.Title ?? match.Value.CertificateAuthorityId;
             Add("ca", ExternalMigrationFindingLevel.Mapped, "Certificate Authority", "Certificate authority",
@@ -150,6 +150,57 @@ namespace Certify.Plugin.CertificateManagers.Migration
                 Add("account", ExternalMigrationFindingLevel.Blocker, "Account", "No ACME account",
                     $"There is no account for {caTitle} on this instance and {Tool}'s account could not be read{(string.IsNullOrWhiteSpace(_source.AccountDescription) ? "" : $": {_source.AccountDescription}")}. Add an account for this CA, then preview again.");
             }
+        }
+
+        /// <summary>
+        /// The source's ACME server is not a CA here, so the item can use this instance's default CA or another CA it has an
+        /// account for. The source's account belongs to the other server, so it is never imported
+        /// </summary>
+        private void MapOtherCertificateAuthority(string endpointText)
+        {
+            var defaultId = string.IsNullOrWhiteSpace(_context.DefaultCertificateAuthorityId) ? StandardCertAuthorities.LETS_ENCRYPT : _context.DefaultCertificateAuthorityId;
+            string TitleOf(string id) => _context.CertificateAuthorities.FirstOrDefault(c => c.Id == id)?.Title ?? id;
+
+            var options = new List<ExternalMigrationInputOption> { new(ExternalMigrationChoices.Default, $"{TitleOf(defaultId)} (default)") };
+            options.AddRange(_context.Accounts
+                .Where(a => !a.IsStagingAccount && !string.IsNullOrWhiteSpace(a.CertificateAuthorityId))
+                .Select(a => a.CertificateAuthorityId!)
+                .Distinct()
+                .Where(id => _context.CertificateAuthorities.Any(c => c.Id == id && c.IsEnabled))
+                .Select(id => new ExternalMigrationInputOption(id, TitleOf(id)))
+                .OrderBy(o => o.Label));
+
+            var chosen = _inputs.TryGetValue("ca", out var value) && options.Any(o => o.Value == value) ? value : null;
+
+            if (chosen == null)
+            {
+                Add("ca", ExternalMigrationFindingLevel.Blocker, "Certificate Authority", "Certificate authority not recognised",
+                    $"The ACME server {endpointText} does not match a certificate authority on this instance. Choose the certificate authority to use instead, or add the server as a custom certificate authority, then preview again.");
+            }
+            else
+            {
+                var caId = chosen == ExternalMigrationChoices.Default ? defaultId : chosen;
+
+                // the default leaves the CA unset, so the item follows this instance's setting
+                _item.CertificateAuthorityId = chosen == ExternalMigrationChoices.Default ? null : chosen;
+                _item.UseStagingMode = false;
+
+                Add("ca", ExternalMigrationFindingLevel.Blocker, "Certificate Authority", "Certificate authority",
+                    $"{TitleOf(caId)}{(chosen == ExternalMigrationChoices.Default ? ", this instance's default," : "")} instead of {endpointText}, which does not match a certificate authority here. Renewals order from {TitleOf(caId)}, so CAA records for these domains must allow it.");
+
+                var hasAccount = _context.Accounts.Any(a => a.CertificateAuthorityId == caId && !a.IsStagingAccount);
+
+                Add("account", hasAccount ? ExternalMigrationFindingLevel.Mapped : ExternalMigrationFindingLevel.Blocker, "Account",
+                    hasAccount ? "Existing ACME account used" : "No ACME account",
+                    hasAccount
+                        ? $"This instance's account for {TitleOf(caId)} is used. {Tool}'s account is with {endpointText}, so it is not imported."
+                        : $"There is no account for {TitleOf(caId)} on this instance, and {Tool}'s account is with {endpointText}. Add an account for {TitleOf(caId)}, then preview again.");
+            }
+
+            var finding = _plan.Findings.First(f => f.Key == "ca");
+            finding.InputType = ExternalMigrationInputTypes.Choice;
+            finding.Options = options;
+            finding.AppliedInput = chosen;
         }
 
         private void MapIdentifiers()

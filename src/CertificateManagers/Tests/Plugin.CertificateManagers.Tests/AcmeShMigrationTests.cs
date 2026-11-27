@@ -523,6 +523,7 @@ namespace Tests.Plugin.CertificateManagers
             Assert.IsTrue(plan.CanImport, string.Join("; ", plan.Findings.Where(f => f.IsUnresolved).Select(f => f.Description)));
             Assert.AreEqual("letsencrypt.org", plan.ProposedItem!.CertificateAuthorityId);
             Assert.IsTrue(plan.ProposedItem.UseStagingMode);
+            Assert.AreEqual("letsencrypt.org", plan.SourceCertificateAuthorityId, "The adopted certificate was issued by the mapped CA");
             Assert.AreEqual("https://acme-staging-v02.api.letsencrypt.org/acme/acct/5", (await manager.GetAccount(await ItemId(manager)))!.AccountUri);
         }
 
@@ -534,6 +535,54 @@ namespace Tests.Plugin.CertificateManagers
             var plan = await Preview(await GetManager<AcmeSh>(_root));
 
             AssertBlocker(plan, "ca", "acme.example.net");
+        }
+
+        [TestMethod]
+        public async Task AcmeShUnknownServerCanUseTheDefaultOrAnotherCertificateAuthority()
+        {
+            WriteAcmeShDomain("example.com", "Le_Webroot='no'", api: "https://acme.example.net/directory");
+            var manager = await GetManager<AcmeSh>(_root);
+
+            ExternalMigrationContext WithCertificateAuthorities(bool withAccount)
+            {
+                var context = Context(withAccount);
+                context.CertificateAuthorities = CertificateAuthority.CoreCertificateAuthorities;
+                context.DefaultCertificateAuthorityId = "letsencrypt.org";
+                context.Accounts.Add(new AccountDetails { StorageKey = "zerossl", CertificateAuthorityId = "zerossl.com", IsStagingAccount = false });
+                context.Accounts.Add(new AccountDetails { StorageKey = "buypass-staging", CertificateAuthorityId = "buypass.com", IsStagingAccount = true });
+                return context;
+            }
+
+            var unresolved = await Preview(manager, WithCertificateAuthorities(true));
+            var ca = Finding(unresolved, "ca");
+
+            AssertBlocker(unresolved, "ca", "acme.example.net");
+            Assert.AreEqual(ExternalMigrationInputTypes.Choice, ca.InputType);
+            CollectionAssert.AreEqual(new[] { ExternalMigrationChoices.Default, "letsencrypt.org", "zerossl.com" }, ca.Options!.Select(o => o.Value).ToArray(),
+                "The default and each CA with a production account here");
+            Assert.IsNull(unresolved.SourceCertificateAuthorityId);
+
+            var byDefault = await Preview(manager, WithCertificateAuthorities(true), new Dictionary<string, string> { ["ca"] = ExternalMigrationChoices.Default });
+
+            Assert.IsFalse(Finding(byDefault, "ca").IsUnresolved);
+            Assert.IsNull(byDefault.ProposedItem!.CertificateAuthorityId, "The default leaves the CA unset, so the item follows the instance setting");
+            Assert.IsFalse(byDefault.ProposedItem.UseStagingMode);
+            Assert.IsNull(byDefault.SourceCertificateAuthorityId);
+            Assert.AreEqual(ExternalMigrationFindingLevel.Mapped, Finding(byDefault, "account").Level);
+            StringAssert.Contains(Finding(byDefault, "account").Description, "not imported");
+
+            var zeroSsl = await Preview(manager, WithCertificateAuthorities(true), new Dictionary<string, string> { ["ca"] = "zerossl.com" });
+
+            Assert.AreEqual("zerossl.com", zeroSsl.ProposedItem!.CertificateAuthorityId);
+            Assert.AreEqual("zerossl.com", Finding(zeroSsl, "ca").AppliedInput);
+            StringAssert.Contains(Finding(zeroSsl, "ca").Description, "CAA");
+            Assert.IsFalse(zeroSsl.HasBlockers);
+
+            var withoutDefaultAccount = await Preview(manager, WithCertificateAuthorities(false), new Dictionary<string, string> { ["ca"] = ExternalMigrationChoices.Default });
+            AssertBlocker(withoutDefaultAccount, "account", "Add an account for Let's Encrypt");
+
+            var notOffered = await Preview(manager, WithCertificateAuthorities(true), new Dictionary<string, string> { ["ca"] = "buypass.com" });
+            AssertBlocker(notOffered, "ca");
         }
 
         [TestMethod]
