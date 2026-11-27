@@ -29,6 +29,8 @@ namespace Certify.Providers.DeploymentTasks
         public static DeploymentProviderDefinition Definition { get; }
         public DeploymentProviderDefinition GetDefinition(DeploymentProviderDefinition currentDefinition = null) => (currentDefinition ?? Definition);
 
+        private const string LogPrefix = "Conjur";
+
         static CyberArkConjur()
         {
             Definition = new DeploymentProviderDefinition
@@ -125,6 +127,10 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             var cert = certificate.Result;
+            log?.Debug("{Prefix}: {Mode:l} to {Address:l}, account '{Account:l}', variable path '{VariablePath:l}', include pfx: {IncludePfx}, CA certificate set: {HasCa}, allow untrusted server certificate: {AllowInvalidTls}",
+                LogPrefix, apply ? "deploying" : "previewing", credential.Address, credential.Account, settings.VariablePath, settings.IncludePfx, credential.CaCertificates != null, credential.AllowInvalidTls);
+            NetworkDevice.LogCertificate(log, LogPrefix, cert);
+
             if (cert == null && apply)
             {
                 results.Add(new ActionResult("No certificate to deploy.", false));
@@ -142,11 +148,13 @@ namespace Certify.Providers.DeploymentTasks
 
             try
             {
-                using var conjur = new Api(credential);
+                using var conjur = new Api(credential, log);
 
+                log?.Debug("{Prefix}: signing in as '{Login:l}'", LogPrefix, credential.Login);
                 var signInProblem = await conjur.SignIn(cancellationToken);
                 if (signInProblem != null)
                 {
+                    log?.Debug("{Prefix}: sign in failed: {Error:l}", LogPrefix, signInProblem);
                     results.Add(new ActionResult($"Conjur: {signInProblem}", false));
                     return results;
                 }
@@ -154,6 +162,9 @@ namespace Certify.Providers.DeploymentTasks
                 // reading the certificate back needs the execute privilege on its variable. Without it, the variables are written every time.
                 var current = await conjur.Send(HttpMethod.Get, conjur.SecretPath(settings.Variable("certificate")), null, cancellationToken);
                 var upToDate = cert != null && current.IsSuccess && current.Text == cert.CertPem;
+                log?.Debug("{Prefix}: variable {Variable:l} {State:l}, up to date: {UpToDate}", LogPrefix, settings.Variable("certificate"),
+                    current.IsSuccess ? (cert != null && current.Text == cert.CertPem ? "holds this certificate" : "holds a different value")
+                        : $"could not be read ({(int)current.Status}), so all variables will be written", upToDate);
 
                 if (!apply)
                 {
@@ -175,6 +186,7 @@ namespace Certify.Providers.DeploymentTasks
                     {
                         var variable = settings.Variable(name);
                         var check = await conjur.Send(HttpMethod.Get, $"{conjur.ResourcePath(variable)}?check=true&privilege=update", null, cancellationToken);
+                        log?.Debug("{Prefix}: update privilege on variable {Variable:l}: {Outcome:l}", LogPrefix, variable, check.IsSuccess ? "permitted" : $"not confirmed ({(int)check.Status}): {check.Error}");
                         if (!check.IsSuccess)
                         {
                             results.Add(new ActionResult(check.Status == HttpStatusCode.NotFound || check.Status == HttpStatusCode.Forbidden
@@ -202,6 +214,7 @@ namespace Certify.Providers.DeploymentTasks
 
                 if (settings.IncludePfx)
                 {
+                    log?.Debug("{Prefix}: reading pfx from {Path:l}", LogPrefix, managedCert.CertificatePath);
                     values["pfx"] = Convert.ToBase64String(await File.ReadAllBytesAsync(managedCert.CertificatePath, cancellationToken));
                 }
 
@@ -220,6 +233,7 @@ namespace Certify.Providers.DeploymentTasks
                     var written = await conjur.Send(HttpMethod.Post, conjur.SecretPath(variable), values[name], cancellationToken);
                     if (!written.IsSuccess)
                     {
+                        log?.Debug("{Prefix}: writing variable {Variable:l} failed ({Status}): {Error:l}", LogPrefix, variable, (int)written.Status, written.Error);
                         results.Add(new ActionResult(written.Status == HttpStatusCode.NotFound || written.Status == HttpStatusCode.Forbidden
                             ? $"Conjur: could not write variable {variable}: {credential.Login} can't update it, or it isn't declared in policy. Declare it, and permit {credential.Login} to update it."
                             : $"Conjur: could not write variable {variable}: {written.Error}", false));
@@ -232,6 +246,7 @@ namespace Certify.Providers.DeploymentTasks
             }
             catch (HttpRequestException exp)
             {
+                log?.Debug("{Prefix}: could not connect to {Address:l}: {Error:l}", LogPrefix, credential.Address, DebugLog.Describe(exp));
                 results.Add(new ActionResult(exp.InnerException is AuthenticationException
                     ? $"Conjur: could not connect to {credential.Address}, as its TLS certificate isn't trusted. Set the CA Certificate of the credential to the Conjur server's CA certificate."
                     : $"Conjur: could not connect to {credential.Address}: {exp.Message}", false));
@@ -239,6 +254,7 @@ namespace Certify.Providers.DeploymentTasks
             }
             catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                log?.Debug("{Prefix}: request to {Address:l} timed out", LogPrefix, credential.Address);
                 results.Add(new ActionResult($"Conjur: request to {credential.Address} timed out.", false));
                 return results;
             }
@@ -297,18 +313,20 @@ namespace Certify.Providers.DeploymentTasks
             private readonly Credential _credential;
             private readonly string _url;
 
-            public Api(Credential credential)
+            public Api(Credential credential, Certify.Models.Providers.ILog log)
             {
                 _credential = credential;
                 var handler = new HttpClientHandler
                 {
-                    ServerCertificateCustomValidationCallback = (_, certificate, chain, errors) => TlsTrust.IsServerCertificateTrusted(certificate, chain, errors, credential.CaCertificates, credential.AllowInvalidTls)
+                    ServerCertificateCustomValidationCallback = (_, certificate, chain, errors) => TlsTrust.IsServerCertificateTrusted(certificate, chain, errors, credential.CaCertificates, credential.AllowInvalidTls, log, LogPrefix)
                 };
 
-                _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
+                // the API key goes in the authenticate request body and the token in a header, neither of which is logged
+                _http = new HttpClient(new DebugLog.HttpHandler(log, LogPrefix, handler)) { Timeout = TimeSpan.FromSeconds(60) };
 
                 // the URL may have a path, e.g. https://tenant.secretsmgr.cyberark.cloud/api for Conjur Cloud
                 _url = credential.Address;
+                log?.Debug("{Prefix}: connecting to {Url:l}", LogPrefix, _url);
             }
 
             private string Account => Uri.EscapeDataString(_credential.Account);

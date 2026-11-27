@@ -34,6 +34,7 @@ namespace Certify.Providers.DeploymentTasks
         public const string ManagedCertificateTag = "certify:managed-certificate-id";
 
         private const string CurrentStage = "AWSCURRENT";
+        private const string LogPrefix = "AWS Secrets Manager";
 
         private static readonly Regex ValidArn = new Regex(@"^arn:[\w+=/,.@-]+:secretsmanager:([a-z0-9-]+):[0-9]{12}:secret:[\w/+=.@-]+$", RegexOptions.Compiled);
         private static readonly Regex ValidName = new Regex(@"^[\w/+=.@-]{1,512}$", RegexOptions.Compiled);
@@ -149,6 +150,11 @@ namespace Certify.Providers.DeploymentTasks
                 return results;
             }
 
+            log?.Debug("{Prefix}: {Mode:l} to secret {SecretId:l} in region {Region:l}{RegionSource:l}, KMS key: {KmsKeyId:l}, include PFX: {IncludePfx}, endpoint: {Endpoint:l}, managed certificate {ManagedCertificateId:l}",
+                LogPrefix, apply ? "deploying" : "previewing", settings.SecretId, region, settings.RegionSetting == null ? " (from the secret ARN)" : "",
+                settings.KmsKeyId ?? "(AWS managed key)", settings.IncludePfx, settings.Endpoint?.ToString() ?? "(standard)", managedCert.Id);
+            NetworkDevice.LogCertificate(log, LogPrefix, certificate.Result);
+
             if (certificate.Result == null && apply)
             {
                 results.Add(new ActionResult("No certificate to deploy.", false));
@@ -157,12 +163,24 @@ namespace Certify.Providers.DeploymentTasks
 
             var secretValue = certificate.Result?.SecretJson(certificate.Result != null && settings.IncludePfx ? await File.ReadAllBytesAsync(managedCert.CertificatePath, cancellationToken) : null);
             var versionId = secretValue == null ? null : VersionId(secretValue);
+            log?.Debug("{Prefix}: version ID for this certificate: {VersionId:l}", LogPrefix, versionId ?? "(none, no certificate yet)");
 
             try
             {
-                using var client = new AmazonSecretsManagerClient(await Aws.SignIn(Aws.GetAccessKey(execParams), region, cancellationToken), Aws.Configure(new AmazonSecretsManagerConfig(), region, settings.Endpoint));
+                using var client = Aws.LogRequests(new AmazonSecretsManagerClient(await Aws.SignIn(Aws.GetAccessKey(execParams), region, cancellationToken, log, LogPrefix), Aws.Configure(new AmazonSecretsManagerConfig(), region, settings.Endpoint)), log, LogPrefix);
 
                 var existing = await Describe(client, settings.SecretId, cancellationToken);
+                if (existing == null)
+                {
+                    log?.Debug("{Prefix}: secret {SecretId:l} not found", LogPrefix, settings.SecretId);
+                }
+                else
+                {
+                    log?.Debug("{Prefix}: found secret {Arn:l}: primary region {PrimaryRegion:l}, deleted date {DeletedDate:u}, rotation enabled {RotationEnabled}, KMS key {KmsKeyId:l}, {Tag:l} tag {Owner:l}, versions: {Versions:l}",
+                        LogPrefix, existing.ARN, string.IsNullOrEmpty(existing.PrimaryRegion) ? "(not a replica)" : existing.PrimaryRegion, existing.DeletedDate, existing.RotationEnabled,
+                        existing.KmsKeyId ?? "(AWS managed key)", ManagedCertificateTag, existing.Tags?.FirstOrDefault(t => t.Key == ManagedCertificateTag)?.Value ?? "(none)",
+                        existing.VersionIdsToStages?.Count > 0 ? string.Join(", ", existing.VersionIdsToStages.Select(v => $"{v.Key} [{string.Join(" ", v.Value ?? new List<string>())}]")) : "none");
+                }
 
                 if (existing == null && settings.IsArn)
                 {
@@ -175,6 +193,7 @@ namespace Certify.Providers.DeploymentTasks
                     var problem = CheckWritable(existing, managedCert.Id, region);
                     if (problem != null)
                     {
+                        log?.Debug("{Prefix}: secret can't be written to: {Problem:l}", LogPrefix, problem);
                         results.Add(new ActionResult($"AWS Secrets Manager: {problem}", false));
                         return results;
                     }
@@ -189,6 +208,11 @@ namespace Certify.Providers.DeploymentTasks
                 var hasVersion = versionId != null && stages.ContainsKey(versionId);
                 var isCurrent = hasVersion && stages[versionId]?.Contains(CurrentStage) == true;
                 var currentVersionId = stages.FirstOrDefault(s => s.Value?.Contains(CurrentStage) == true).Key;
+                log?.Debug("{Prefix}: current version {CurrentVersionId:l}, {Decision:l}", LogPrefix, currentVersionId ?? "(none)",
+                    existing == null ? "will create the secret"
+                    : isCurrent ? $"version {versionId} is already current, nothing to change"
+                    : hasVersion ? $"version {versionId} exists but isn't current, will move {CurrentStage} to it"
+                    : "will add a new version");
 
                 if (!apply)
                 {
@@ -225,6 +249,7 @@ namespace Certify.Providers.DeploymentTasks
                         Tags = new List<Tag> { new Tag { Key = ManagedCertificateTag, Value = managedCert.Id } }
                     }, cancellationToken);
 
+                    log?.Debug("{Prefix}: created secret {Arn:l} with version {VersionId:l}", LogPrefix, created.ARN, created.VersionId);
                     results.Add(new ActionResult($"AWS Secrets Manager: created secret {created.ARN} holding the certificate. Later renewals become its current value.", true));
                 }
                 else if (isCurrent)
@@ -244,6 +269,7 @@ namespace Certify.Providers.DeploymentTasks
                         RemoveFromVersionId = currentVersionId
                     }, cancellationToken);
 
+                    log?.Debug("{Prefix}: moved {Stage:l} from version {From:l} to version {To:l}", LogPrefix, CurrentStage, currentVersionId ?? "(none)", versionId);
                     results.Add(new ActionResult($"AWS Secrets Manager: secret {existing.ARN} already had this certificate as version {versionId}, which is now its current value again.", true));
                 }
                 else
@@ -264,16 +290,19 @@ namespace Certify.Providers.DeploymentTasks
             }
             catch (AmazonServiceException exp)
             {
+                Aws.LogError(log, LogPrefix, exp);
                 results.Add(new ActionResult($"AWS Secrets Manager: {Aws.DescribeError(exp, Permissions)}", false));
                 return results;
             }
             catch (Exception exp) when (exp is AmazonClientException || exp is HttpRequestException)
             {
+                Aws.LogError(log, LogPrefix, exp);
                 results.Add(new ActionResult($"AWS Secrets Manager: could not connect to Secrets Manager in {region}: {exp.Message}", false));
                 return results;
             }
             catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                log?.Debug("{Prefix}: request to Secrets Manager in {Region:l} timed out", LogPrefix, region);
                 results.Add(new ActionResult($"AWS Secrets Manager: request to Secrets Manager in {region} timed out.", false));
                 return results;
             }

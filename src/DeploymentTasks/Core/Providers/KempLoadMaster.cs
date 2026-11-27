@@ -24,6 +24,8 @@ namespace Certify.Providers.DeploymentTasks
         public static DeploymentProviderDefinition Definition { get; }
         public DeploymentProviderDefinition GetDefinition(DeploymentProviderDefinition currentDefinition = null) => (currentDefinition ?? Definition);
 
+        private const string LogPrefix = "Kemp LoadMaster";
+
         // certificate names on the LoadMaster may only use these characters, and must not contain API parameter names
         private static readonly Regex ValidCertName = new Regex("^[A-Za-z0-9._-]{1,128}$", RegexOptions.Compiled);
         private static readonly string[] ReservedCertNameWords = { "ident", "cfile", "kfile", "ffile", "replace", "password" };
@@ -116,6 +118,10 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             var hasCertificate = certificate.Result != null;
+            log?.Debug("{Prefix}: {Mode:l} to {Address:l}, certificate name '{CertName:l}', allow untrusted LoadMaster certificate: {AllowInvalidTls}",
+                LogPrefix, apply ? "deploying" : "previewing", settings.Address, settings.CertName, settings.AllowInvalidTls);
+            NetworkDevice.LogCertificate(log, LogPrefix, certificate.Result);
+
             if (!hasCertificate && apply)
             {
                 results.Add(new ActionResult("No certificate to deploy.", false));
@@ -128,15 +134,20 @@ namespace Certify.Providers.DeploymentTasks
                 .ToList();
 
             var signIn = SignIn.FromCredentials(execParams.Credentials);
-            using var client = new LoadMasterClient(settings.Address, signIn, settings.AllowInvalidTls);
+            using var client = new LoadMasterClient(settings.Address, signIn, settings.AllowInvalidTls, log);
 
             try
             {
+                log?.Debug("{Prefix}: signing in using {SignIn:l}", LogPrefix, signIn.Description);
                 var existingCerts = await client.ListNames("listcert", cancellationToken);
                 var existingIntermediates = await client.ListNames("listintermediate", cancellationToken);
 
                 var replace = existingCerts.Contains(settings.CertName, StringComparer.OrdinalIgnoreCase);
                 var missingIntermediates = intermediates.Where(i => !existingIntermediates.Contains(i.Name, StringComparer.OrdinalIgnoreCase)).ToList();
+
+                log?.Debug("{Prefix}: found {Count} certificates, '{CertName:l}' {Decision:l}", LogPrefix, existingCerts.Count, settings.CertName, replace ? "exists and will be replaced" : "not found and will be added");
+                log?.Debug("{Prefix}: found {Count} intermediate certificates, missing: {Missing:l}", LogPrefix, existingIntermediates.Count,
+                    missingIntermediates.Any() ? string.Join(", ", missingIntermediates.Select(i => $"'{i.Subject}' ({i.Name})")) : "none");
 
                 if (!apply)
                 {
@@ -169,6 +180,7 @@ namespace Certify.Providers.DeploymentTasks
 
                     var addIntermediate = await client.Post("addintermediate", new Dictionary<string, string> { { "cert", intermediate.Name } }, intermediate.Pem, cancellationToken);
 
+                    log?.Debug("{Prefix}: adding intermediate certificate '{Name:l}' {Outcome:l}", LogPrefix, intermediate.Name, addIntermediate.IsSuccess ? "succeeded" : "failed: " + addIntermediate.Message);
                     if (!addIntermediate.IsSuccess)
                     {
                         // the same intermediate may already be present under another name, so this does not stop the certificate update
@@ -182,6 +194,7 @@ namespace Certify.Providers.DeploymentTasks
 
                 var addCert = await client.Post("addcert", new Dictionary<string, string> { { "cert", settings.CertName }, { "replace", replace ? "1" : "0" } }, certAndKeyPem, cancellationToken);
 
+                log?.Debug("{Prefix}: {Action:l} certificate '{CertName:l}' {Outcome:l}", LogPrefix, replace ? "replacing" : "adding", settings.CertName, addCert.IsSuccess ? "succeeded" : "failed: " + addCert.Message);
                 if (!addCert.IsSuccess)
                 {
                     results.Add(new ActionResult($"Kemp LoadMaster: failed to {(replace ? "replace" : "add")} certificate '{settings.CertName}': {addCert.Message}", false));
@@ -193,16 +206,19 @@ namespace Certify.Providers.DeploymentTasks
             }
             catch (LoadMasterApiException exp)
             {
+                log?.Debug("{Prefix}: {Error:l}", LogPrefix, exp.Message);
                 results.Add(new ActionResult($"Kemp LoadMaster: {exp.Message}", false));
                 return results;
             }
             catch (HttpRequestException exp)
             {
+                log?.Debug("{Prefix}: could not connect to {Address:l}: {Error:l}", LogPrefix, settings.Address, DebugLog.Describe(exp));
                 results.Add(new ActionResult($"Kemp LoadMaster: could not connect to {settings.Address}: {exp.Message}" + NetworkDevice.ConnectionFailureHint(settings.AllowInvalidTls, "Allow Untrusted LoadMaster Certificate"), false));
                 return results;
             }
             catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                log?.Debug("{Prefix}: request to {Address:l} timed out", LogPrefix, settings.Address);
                 results.Add(new ActionResult($"Kemp LoadMaster: request to {settings.Address} timed out.", false));
                 return results;
             }
@@ -260,12 +276,15 @@ namespace Certify.Providers.DeploymentTasks
         {
             private readonly HttpClient _http;
             private readonly SignIn _signIn;
+            private readonly Certify.Models.Providers.ILog _log;
 
-            public LoadMasterClient(Uri address, SignIn signIn, bool allowInvalidTls)
+            public LoadMasterClient(Uri address, SignIn signIn, bool allowInvalidTls, Certify.Models.Providers.ILog log)
             {
                 _signIn = signIn;
+                _log = log;
 
-                _http = NetworkDevice.CreateHttpClient(new Uri(address.GetLeftPart(UriPartial.Authority) + "/access/"), allowInvalidTls);
+                // the API key goes in the apikey query parameter, which the request log masks
+                _http = NetworkDevice.CreateHttpClient(new Uri(address.GetLeftPart(UriPartial.Authority) + "/access/"), allowInvalidTls, log: log, logPrefix: LogPrefix);
 
                 if (!signIn.UsesApiKey)
                 {
@@ -320,9 +339,11 @@ namespace Certify.Providers.DeploymentTasks
                 {
                     xml = XDocument.Parse(body);
                 }
-                catch (System.Xml.XmlException)
+                catch (System.Xml.XmlException exp)
                 {
                     // not an API response, e.g. the address is not a LoadMaster or the API interface is disabled
+                    _log?.Debug("{Prefix}: response to '{Command:l}' is not XML ({ContentType:l}, {Length} characters): {Error:l}", LogPrefix, command,
+                        response.Content.Headers.ContentType?.ToString() ?? "no content type", body.Length, exp.Message);
                 }
 
                 var root = xml?.Root;
@@ -344,6 +365,8 @@ namespace Certify.Providers.DeploymentTasks
                     return (true, root.Element("Success")?.Value, xml);
                 }
 
+                _log?.Debug("{Prefix}: '{Command:l}' returned stat {Stat:l}, code {Code:l}: {Error:l}", LogPrefix, command,
+                    (string)root.Attribute("stat") ?? "(none)", (string)root.Attribute("code") ?? "(none)", string.IsNullOrWhiteSpace(error) ? "(no error message)" : error);
                 return (false, string.IsNullOrWhiteSpace(error) ? $"'{command}' failed (HTTP {(int)response.StatusCode})" : error, xml);
             }
 

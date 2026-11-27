@@ -27,6 +27,7 @@ namespace Certify.Providers.DeploymentTasks
 
         // local certificate names are limited to 35 characters, leaving room for the _yyMMddHHmmss suffix
         private const int MaxNameLength = 22;
+        private const string LogPrefix = "FortiGate";
         private static readonly Regex ValidName = new Regex($"^[A-Za-z0-9_][A-Za-z0-9_.-]{{0,{MaxNameLength - 1}}}$", RegexOptions.Compiled);
         private static readonly Regex ValidVdom = new Regex("^[A-Za-z0-9_.-]{1,31}$", RegexOptions.Compiled);
 
@@ -120,29 +121,40 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             var cert = certificate.Result;
+            log?.Debug("{Prefix}: {Mode:l} to {Address:l}, VDOM {Vdom:l}, certificate name '{CertName:l}', allow untrusted device certificate: {AllowInvalidTls}",
+                LogPrefix, apply ? "deploying" : "previewing", settings.Address, settings.Vdom, settings.CertName, settings.AllowInvalidTls);
+            NetworkDevice.LogCertificate(log, LogPrefix, cert);
+
             if (cert == null && apply)
             {
                 results.Add(new ActionResult("No certificate to deploy.", false));
                 return results;
             }
 
-            using var client = new FortiOsClient(settings.Address, GetApiToken(execParams).Trim(), settings.Vdom, settings.AllowInvalidTls);
+            using var client = new FortiOsClient(settings.Address, GetApiToken(execParams).Trim(), settings.Vdom, settings.AllowInvalidTls, log);
+            log?.Debug("{Prefix}: authenticating with the API token credential", LogPrefix);
 
             try
             {
                 // previous deployments are named {name}_{yyMMddHHmmss}; a certificate named exactly {name} (e.g. imported by hand) is replaced too
                 var previousName = new Regex($"^{Regex.Escape(settings.CertName)}(_\\d{{12}})?$");
-                var previous = (await client.ListCertificates(cancellationToken))
+                var available = await client.ListCertificates(cancellationToken);
+                var previous = available
                     .Where(c => previousName.IsMatch(c.Name) && c.Source != "factory")
                     .ToList();
+                log?.Debug("{Prefix}: found {Count} certificates, previous certificates to replace: {Previous:l}", LogPrefix, available.Count,
+                    previous.Count == 0 ? "none" : string.Join(", ", previous.Select(p => $"'{p.Name}' (source {p.Source ?? "unknown"}, q_type {p.QType})")));
 
                 var references = new List<CertificateReference>();
                 foreach (var old in previous)
                 {
-                    references.AddRange(await client.FindReferences(old, cancellationToken));
+                    var found = await client.FindReferences(old, cancellationToken);
+                    log?.Debug("{Prefix}: '{Name:l}' is used by: {References:l}", LogPrefix, old.Name, found.Count == 0 ? "nothing" : string.Join(", ", found.Select(r => r.Description)));
+                    references.AddRange(found);
                 }
 
                 var newName = $"{settings.CertName}_{DateTime.UtcNow:yyMMddHHmmss}";
+                log?.Debug("{Prefix}: new certificate name '{NewName:l}'", LogPrefix, newName);
 
                 if (!apply)
                 {
@@ -168,6 +180,7 @@ namespace Certify.Providers.DeploymentTasks
                 // intermediates are imported as CA certificates, so the FortiGate sends the full chain
                 foreach (var intermediate in cert.Intermediates)
                 {
+                    log?.Debug("{Prefix}: importing intermediate CA certificate '{Subject:l}' ({Thumbprint:l})", LogPrefix, intermediate.Subject, intermediate.Thumbprint);
                     var ca = await client.Monitor("vpn-certificate/ca/import", new JsonObject
                     {
                         ["import_method"] = "file",
@@ -176,6 +189,8 @@ namespace Certify.Providers.DeploymentTasks
                     }, cancellationToken);
 
                     // -328: the CA certificate already exists
+                    log?.Debug("{Prefix}: intermediate CA certificate '{Subject:l}' {Outcome:l}", LogPrefix, intermediate.Subject,
+                        ca.IsSuccess ? "imported" : ca.ErrorCode == -328 ? "already exists" : "import failed: " + ca.Message);
                     if (!ca.IsSuccess && ca.ErrorCode != -328)
                     {
                         var msg = $"FortiGate: could not import intermediate certificate {intermediate.Subject}: {ca.Message}";
@@ -195,6 +210,7 @@ namespace Certify.Providers.DeploymentTasks
                     ["key_file_content"] = Base64(cert.KeyPem)
                 }, cancellationToken);
 
+                log?.Debug("{Prefix}: import of '{NewName:l}' {Outcome:l}", LogPrefix, newName, import.IsSuccess ? "succeeded" : "failed: " + import.Message);
                 if (!import.IsSuccess)
                 {
                     results.Add(new ActionResult($"FortiGate: failed to import certificate '{newName}', nothing was changed: {import.Message}", false));
@@ -208,6 +224,7 @@ namespace Certify.Providers.DeploymentTasks
                     log?.Information($"FortiGate: moving {reference.Description} from '{reference.Certificate}' to '{newName}'");
 
                     var moved = await client.MoveReference(reference, newName, cancellationToken);
+                    log?.Debug("{Prefix}: moving {Reference:l} {Outcome:l}", LogPrefix, reference.Description, moved.IsSuccess ? "succeeded" : "failed: " + moved.Message);
                     if (!moved.IsSuccess)
                     {
                         stillUsed.Add(reference.Certificate);
@@ -215,8 +232,14 @@ namespace Certify.Providers.DeploymentTasks
                     }
                 }
 
+                if (stillUsed.Any())
+                {
+                    log?.Debug("{Prefix}: keeping previous certificates still in use: {Names:l}", LogPrefix, string.Join(", ", stillUsed.Select(n => $"'{n}'")));
+                }
+
                 foreach (var old in previous.Where(p => !stillUsed.Contains(p.Name)))
                 {
+                    log?.Debug("{Prefix}: deleting previous certificate '{Name:l}'", LogPrefix, old.Name);
                     var deleted = await client.DeleteCertificate(old.Name, cancellationToken);
                     if (!deleted.IsSuccess)
                     {
@@ -243,16 +266,19 @@ namespace Certify.Providers.DeploymentTasks
             }
             catch (FortiOsApiException exp)
             {
+                log?.Debug("{Prefix}: {Error:l}", LogPrefix, exp.Message);
                 results.Add(new ActionResult($"FortiGate: {exp.Message}", false));
                 return results;
             }
             catch (HttpRequestException exp)
             {
+                log?.Debug("{Prefix}: could not connect to {Address:l}: {Error:l}", LogPrefix, settings.Address, DebugLog.Describe(exp));
                 results.Add(new ActionResult($"FortiGate: could not connect to {settings.Address}: {exp.Message}" + NetworkDevice.ConnectionFailureHint(settings.AllowInvalidTls, "Allow Untrusted FortiGate Certificate"), false));
                 return results;
             }
             catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                log?.Debug("{Prefix}: request to {Address:l} timed out", LogPrefix, settings.Address);
                 results.Add(new ActionResult($"FortiGate: request to {settings.Address} timed out.", false));
                 return results;
             }
@@ -300,11 +326,13 @@ namespace Certify.Providers.DeploymentTasks
         {
             private readonly HttpClient _http;
             private readonly string _vdom;
+            private readonly Certify.Models.Providers.ILog _log;
 
-            public FortiOsClient(Uri address, string apiToken, string vdom, bool allowInvalidTls)
+            public FortiOsClient(Uri address, string apiToken, string vdom, bool allowInvalidTls, Certify.Models.Providers.ILog log)
             {
                 _vdom = vdom;
-                _http = NetworkDevice.CreateHttpClient(new Uri(address.GetLeftPart(UriPartial.Authority) + "/api/v2/"), allowInvalidTls);
+                _log = log;
+                _http = NetworkDevice.CreateHttpClient(new Uri(address.GetLeftPart(UriPartial.Authority) + "/api/v2/"), allowInvalidTls, log: log, logPrefix: LogPrefix);
                 _http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Bearer " + apiToken);
             }
 
@@ -351,6 +379,11 @@ namespace Certify.Providers.DeploymentTasks
                 if (!references.Any(r => r.IsAdminServerCert))
                 {
                     var global = await Send(HttpMethod.Get, "cmdb/system/global", null, null, cancellationToken);
+                    if (!global.IsSuccess)
+                    {
+                        _log?.Debug("{Prefix}: could not read the admin interface certificate, so it is not checked: {Error:l}", LogPrefix, global.Message);
+                    }
+
                     if (ReadAttribute(global.Body, "admin-server-cert") is JsonNode admin && Names(admin).Contains(certificate.Name))
                     {
                         references.Add(new CertificateReference(certificate.Name, "system", "global", null, "admin-server-cert"));
@@ -378,6 +411,7 @@ namespace Certify.Providers.DeploymentTasks
                     JsonArray list => new JsonArray(list.Select(i => (JsonNode)new JsonObject { ["name"] = Names(i).Contains(reference.Certificate) ? newName : Names(i).FirstOrDefault() }).ToArray()),
                     _ => JsonValue.Create(newName)
                 };
+                _log?.Debug("{Prefix}: setting {Path:l} {Attribute:l} to {Value:l}", LogPrefix, objectPath, reference.Attribute, value.ToJsonString());
 
                 return await Send(HttpMethod.Put, objectPath, null, new JsonObject { [reference.Attribute] = value }, cancellationToken);
             }
@@ -391,6 +425,7 @@ namespace Certify.Providers.DeploymentTasks
                 catch (HttpRequestException exp)
                 {
                     // e.g. the connection was reset as the admin interface certificate changed
+                    _log?.Debug("{Prefix}: deleting '{Name:l}' failed: {Error:l}", LogPrefix, name, DebugLog.Describe(exp));
                     return new FortiOsResult(false, null, exp.Message, null);
                 }
             }
@@ -462,6 +497,12 @@ namespace Certify.Providers.DeploymentTasks
                 }
 
                 var message = (string.IsNullOrEmpty(detail) ? $"HTTP {(int)response.StatusCode}" : detail) + (errorCode != null ? $" (error {errorCode})" : "");
+                if (response.IsSuccessStatusCode)
+                {
+                    // not logged by the HTTP handler, as the HTTP status was success
+                    _log?.Debug("{Prefix}: {Path:l} returned an error: {Error:l}", LogPrefix, path, message);
+                }
+
                 return new FortiOsResult(false, errorCode, message, json);
             }
 

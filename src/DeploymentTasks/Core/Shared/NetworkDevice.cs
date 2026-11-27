@@ -14,6 +14,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Certify.Models;
 using Certify.Models.Config;
+using Certify.Models.Providers;
 using Certify.Providers.DeploymentTasks;
 using Certify.Shared.Core.Utils.PKI;
 
@@ -142,16 +143,32 @@ namespace Certify.Providers.Deployment.Core.Shared
         /// <summary>
         /// HTTP client for a device management API. If allowed, the device's own TLS certificate is not checked (e.g. a default self-signed certificate).
         /// With credentials, the client answers HTTP Digest or Basic authentication challenges itself.
+        /// With a log, each request (and a rejected device certificate) is logged at debug level, prefixed with the log prefix.
         /// </summary>
-        public static HttpClient CreateHttpClient(Uri baseAddress, bool allowInvalidTls, ICredentials credentials = null)
+        public static HttpClient CreateHttpClient(Uri baseAddress, bool allowInvalidTls, ICredentials credentials = null, ILog log = null, string logPrefix = null)
         {
             var handler = new HttpClientHandler { Credentials = credentials };
             if (allowInvalidTls)
             {
                 handler.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
             }
+            else if (log != null)
+            {
+                handler.ServerCertificateCustomValidationCallback = (_, certificate, chain, errors) =>
+                {
+                    if (errors == System.Net.Security.SslPolicyErrors.None)
+                    {
+                        return true;
+                    }
 
-            return new HttpClient(handler)
+                    DebugLog.TlsRejected(log, logPrefix, certificate, chain, errors);
+                    return false;
+                };
+            }
+
+            log?.Debug("{Prefix}: connecting to {Address:l}{Tls:l}", logPrefix, baseAddress, allowInvalidTls ? " (device TLS certificate not checked)" : "");
+
+            return new HttpClient(new DebugLog.HttpHandler(log, logPrefix, handler))
             {
                 BaseAddress = baseAddress,
                 Timeout = TimeSpan.FromSeconds(60)
@@ -189,6 +206,29 @@ namespace Certify.Providers.Deployment.Core.Shared
         /// </summary>
         public static string ConnectionFailureHint(bool allowInvalidTls, string allowInvalidTlsSettingName)
             => allowInvalidTls ? "" : $" If the device uses a self-signed management certificate, enable '{allowInvalidTlsSettingName}'.";
+
+        /// <summary>
+        /// Log which certificate is being deployed, at debug level: the end entity certificate, key type and intermediates
+        /// </summary>
+        public static void LogCertificate(ILog log, string logPrefix, DeviceCertificate cert)
+        {
+            if (log == null)
+            {
+                return;
+            }
+
+            if (cert == null)
+            {
+                log.Debug("{Prefix}: no certificate has been issued yet", logPrefix);
+                return;
+            }
+
+            using var endEntity = X509Certificate2.CreateFromPem(cert.CertPem);
+            var keyType = cert.KeyPem.Contains("BEGIN EC PRIVATE KEY") ? "EC" : cert.KeyPem.Contains("BEGIN RSA PRIVATE KEY") ? "RSA" : "PKCS#8";
+
+            log.Debug("{Prefix}: certificate to deploy: {Certificate:l}, {KeyType:l} key, intermediates: {Intermediates:l}", logPrefix, DebugLog.Describe(endEntity), keyType,
+                cert.Intermediates.Count == 0 ? "none" : string.Join(", ", cert.Intermediates.Select(i => $"'{i.Subject}' ({i.Thumbprint})")));
+        }
 
         /// <summary>
         /// Load the managed certificate's key, certificate and intermediates. Result is null if no certificate has been issued yet.

@@ -28,6 +28,8 @@ namespace Certify.Providers.DeploymentTasks
         public static DeploymentProviderDefinition Definition { get; }
         public DeploymentProviderDefinition GetDefinition(DeploymentProviderDefinition currentDefinition = null) => (currentDefinition ?? Definition);
 
+        private const string LogPrefix = "Palo Alto";
+
         private static readonly Regex ValidName = new Regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$", RegexOptions.Compiled);
         private static readonly Regex ValidVsys = new Regex("^vsys[0-9]{1,3}$", RegexOptions.Compiled);
         private static readonly Regex PemCertBlock = new Regex("-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----", RegexOptions.Compiled);
@@ -125,6 +127,10 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             var cert = certificate.Result;
+            log?.Debug("{Prefix}: {Mode:l} to {Address:l}, certificate name '{CertName:l}', location: {Location:l}, allow untrusted firewall certificate: {AllowInvalidTls}",
+                LogPrefix, apply ? "deploying" : "previewing", settings.Address, settings.CertName, settings.Vsys ?? "shared", settings.AllowInvalidTls);
+            NetworkDevice.LogCertificate(log, LogPrefix, cert);
+
             if (cert == null && apply)
             {
                 results.Add(new ActionResult("No certificate to deploy.", false));
@@ -135,7 +141,7 @@ namespace Certify.Providers.DeploymentTasks
             var location = settings.Vsys == null ? "Shared" : $"virtual system {settings.Vsys}";
             var imported = false;
 
-            using var client = new PanOsClient(settings.Address, settings.AllowInvalidTls);
+            using var client = new PanOsClient(settings.Address, settings.AllowInvalidTls, log);
 
             string failure(string message) => imported
                 ? $"Palo Alto: certificate '{settings.CertName}' was imported, but committing it failed, so the firewall isn't using it yet: {message}"
@@ -143,10 +149,21 @@ namespace Certify.Providers.DeploymentTasks
 
             try
             {
+                log?.Debug("{Prefix}: signing in as '{Username:l}'", LogPrefix, username);
                 await client.SignIn(username, password, cancellationToken);
 
                 var existing = await client.GetRunningCertificate(settings.CertName, settings.Vsys, cancellationToken);
                 var upToDate = cert != null && existing != null && existing.HasPrivateKey && existing.Thumbprint == Thumbprint(cert.CertPem);
+
+                if (existing == null)
+                {
+                    log?.Debug("{Prefix}: no certificate '{CertName:l}' in the running configuration of {Location:l}", LogPrefix, settings.CertName, location);
+                }
+                else
+                {
+                    log?.Debug("{Prefix}: running certificate '{CertName:l}' in {Location:l}: thumbprint {Thumbprint:l}, has private key: {HasPrivateKey}, up to date: {UpToDate}",
+                        LogPrefix, settings.CertName, location, existing.Thumbprint ?? "(unreadable)", existing.HasPrivateKey, upToDate);
+                }
 
                 if (!apply)
                 {
@@ -176,6 +193,7 @@ namespace Certify.Providers.DeploymentTasks
 
                 // the key and certificate with its chain in one file, so the key and certificate change together
                 var import = await client.ImportKeyPair(settings.CertName, settings.Vsys, cert.KeyPem + cert.CertPem + string.Concat(cert.Intermediates.Select(i => i.Pem)), cancellationToken);
+                log?.Debug("{Prefix}: import of certificate '{CertName:l}' {Outcome:l}", LogPrefix, settings.CertName, import.IsSuccess ? "succeeded" : $"failed (code {import.Code ?? "none"}): " + import.Message);
                 if (!import.IsSuccess)
                 {
                     results.Add(new ActionResult($"Palo Alto: failed to import certificate '{settings.CertName}', nothing was changed: {import.Message}", false));
@@ -203,16 +221,19 @@ namespace Certify.Providers.DeploymentTasks
             }
             catch (PanOsApiException exp)
             {
+                log?.Debug("{Prefix}: {Error:l}", LogPrefix, exp.Message);
                 results.Add(new ActionResult(failure(exp.Message), false));
                 return results;
             }
             catch (HttpRequestException exp)
             {
+                log?.Debug("{Prefix}: could not connect to {Address:l}: {Error:l}", LogPrefix, settings.Address, DebugLog.Describe(exp));
                 results.Add(new ActionResult(failure($"could not connect to {settings.Address}: {exp.Message}" + NetworkDevice.ConnectionFailureHint(settings.AllowInvalidTls, "Allow Untrusted Firewall Certificate")), false));
                 return results;
             }
             catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                log?.Debug("{Prefix}: request to {Address:l} timed out", LogPrefix, settings.Address);
                 results.Add(new ActionResult(failure($"request to {settings.Address} timed out."), false));
                 return results;
             }
@@ -280,11 +301,13 @@ namespace Certify.Providers.DeploymentTasks
         private sealed class PanOsClient : IDisposable
         {
             private readonly HttpClient _http;
+            private readonly Certify.Models.Providers.ILog _log;
             private string _apiKey;
 
-            public PanOsClient(Uri address, bool allowInvalidTls)
+            public PanOsClient(Uri address, bool allowInvalidTls, Certify.Models.Providers.ILog log)
             {
-                _http = NetworkDevice.CreateHttpClient(new Uri(address.GetLeftPart(UriPartial.Authority) + "/api/"), allowInvalidTls);
+                _log = log;
+                _http = NetworkDevice.CreateHttpClient(new Uri(address.GetLeftPart(UriPartial.Authority) + "/api/"), allowInvalidTls, log: log, logPrefix: LogPrefix);
             }
 
             public async Task SignIn(string username, string password, CancellationToken cancellationToken)
@@ -296,6 +319,8 @@ namespace Certify.Providers.DeploymentTasks
                 {
                     throw new PanOsApiException($"could not sign in: {result.Message ?? "no API key was returned"}");
                 }
+
+                _log?.Debug("{Prefix}: signed in, API key received", LogPrefix);
             }
 
             /// <summary>
@@ -354,8 +379,11 @@ namespace Certify.Providers.DeploymentTasks
                 if (!result.IsSuccess || string.IsNullOrEmpty(jobId))
                 {
                     // without a job there was nothing to commit
+                    _log?.Debug("{Prefix}: commit request {Outcome:l}", LogPrefix, result.IsSuccess ? "started no job, so there was nothing to commit" : $"failed (code {result.Code ?? "none"}): " + result.Message);
                     return result;
                 }
+
+                _log?.Debug("{Prefix}: commit job {JobId:l} started, waiting up to {Timeout} minutes", LogPrefix, jobId, timeout.TotalMinutes);
 
                 var deadline = DateTime.UtcNow + timeout;
                 var delay = TimeSpan.Zero;
@@ -373,16 +401,21 @@ namespace Certify.Providers.DeploymentTasks
                     catch (Exception exp) when ((exp is HttpRequestException || (exp is TaskCanceledException && !cancellationToken.IsCancellationRequested)) && DateTime.UtcNow < deadline)
                     {
                         // the management web server restarts when the commit changes its own certificate
+                        _log?.Debug("{Prefix}: checking commit job {JobId:l} failed, retrying: {Error:l}", LogPrefix, jobId, DebugLog.Describe(exp));
                         continue;
                     }
 
                     if (!status.IsSuccess)
                     {
+                        _log?.Debug("{Prefix}: checking commit job {JobId:l} failed (code {Code:l}): {Error:l}", LogPrefix, jobId, status.Code ?? "none", status.Message);
                         return status with { Message = $"could not check commit job {jobId}: {status.Message}" };
                     }
 
                     var job = status.Body.Descendants("job").FirstOrDefault();
                     var state = job?.Element("status")?.Value?.Trim();
+                    _log?.Debug("{Prefix}: commit job {JobId:l} status: {State:l}, progress: {Progress:l}, result: {Result:l}", LogPrefix, jobId,
+                        state ?? "(job not found)", job?.Element("progress")?.Value?.Trim() ?? "-", job?.Element("result")?.Value?.Trim() ?? "-");
+
                     if (state == "FIN" || state == "FAIL")
                     {
                         if (job.Element("result")?.Value?.Trim() == "OK")
@@ -426,9 +459,11 @@ namespace Certify.Providers.DeploymentTasks
                 {
                     root = string.IsNullOrWhiteSpace(text) ? null : XDocument.Parse(text).Root;
                 }
-                catch (XmlException)
+                catch (XmlException exp)
                 {
                     // not a PAN-OS API response, e.g. the address is not the firewall management interface
+                    _log?.Debug("{Prefix}: response is not XML ({ContentType:l}, {Length} characters): {Error:l}", LogPrefix,
+                        response.Content.Headers.ContentType?.ToString() ?? "no content type", text.Length, exp.Message);
                 }
 
                 var accessDenied = response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden;
@@ -455,6 +490,8 @@ namespace Certify.Providers.DeploymentTasks
                 {
                     message = $"HTTP {(int)response.StatusCode}";
                 }
+
+                _log?.Debug("{Prefix}: XML API returned status '{Status:l}', code {Code:l}: {Message:l}", LogPrefix, (string)root.Attribute("status") ?? "(none)", code ?? "none", message);
 
                 if (accessDenied || code == "403")
                 {

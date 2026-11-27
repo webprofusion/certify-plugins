@@ -25,6 +25,7 @@ namespace Certify.Providers.DeploymentTasks
         public DeploymentProviderDefinition GetDefinition(DeploymentProviderDefinition currentDefinition = null) => (currentDefinition ?? Definition);
 
         private const string Partition = "Common";
+        private const string LogPrefix = "BIG-IP";
         private const string UploadFolder = "/var/config/rest/downloads";
 
         // BIG-IP object names: start with a letter or underscore, then letters, numbers and _ . -
@@ -121,6 +122,10 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             var cert = certificate.Result;
+            log?.Debug("{Prefix}: {Mode:l} to {Address:l}, certificate name '{CertName:l}', save config: {SaveConfig}, sync group: {SyncGroup:l}, allow untrusted device certificate: {AllowInvalidTls}",
+                LogPrefix, apply ? "deploying" : "previewing", settings.Address, settings.CertName, settings.SaveConfig, string.IsNullOrEmpty(settings.SyncGroup) ? "(none)" : settings.SyncGroup, settings.AllowInvalidTls);
+            NetworkDevice.LogCertificate(log, LogPrefix, cert);
+
             if (cert == null && apply)
             {
                 results.Add(new ActionResult("No certificate to deploy.", false));
@@ -128,10 +133,11 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             var (username, password) = GetCredentials(execParams).Value;
-            using var client = new IControlClient(settings.Address, settings.AllowInvalidTls);
+            using var client = new IControlClient(settings.Address, settings.AllowInvalidTls, log);
 
             try
             {
+                log?.Debug("{Prefix}: signing in as '{Username:l}'", LogPrefix, username);
                 await client.SignIn(username, password, cancellationToken);
 
                 try
@@ -161,6 +167,8 @@ namespace Certify.Providers.DeploymentTasks
                     }
 
                     var certExists = existing.Contains(("ssl-cert", settings.CertName));
+                    log?.Debug("{Prefix}: existing objects in partition {Partition:l}: {Existing:l}", LogPrefix, Partition,
+                        existing.Count == 0 ? "none" : string.Join(", ", existing.Select(e => $"{e.Type} '{e.Name}'")));
 
                     if (!apply)
                     {
@@ -195,6 +203,7 @@ namespace Certify.Providers.DeploymentTasks
                     {
                         foreach (var upload in uploads)
                         {
+                            log?.Debug("{Prefix}: uploading {Type:l} '{Name:l}' as {File:l}", LogPrefix, upload.Type, upload.Name, upload.File);
                             await client.Upload(upload.File, upload.Content, cancellationToken);
                             uploaded.Add(upload.File);
                         }
@@ -203,6 +212,7 @@ namespace Certify.Providers.DeploymentTasks
 
                         // the key and certificate change together, so profiles using them never see a key which doesn't match the certificate
                         var transaction = await client.BeginTransaction(cancellationToken);
+                        log?.Debug("{Prefix}: started transaction {Transaction:l}", LogPrefix, transaction);
                         foreach (var upload in uploads)
                         {
                             var sourcePath = $"file://{UploadFolder}/{upload.File}";
@@ -212,6 +222,7 @@ namespace Certify.Providers.DeploymentTasks
 
                             if (!queued.IsSuccess)
                             {
+                                log?.Debug("{Prefix}: discarding transaction {Transaction:l}, as queueing {Type:l} '{Name:l}' failed: {Message:l}", LogPrefix, transaction, upload.Type, upload.Name, queued.Message);
                                 await client.DiscardTransaction(transaction);
                                 results.Add(new ActionResult($"BIG-IP: failed to {(existing.Contains((upload.Type, upload.Name)) ? "update" : "add")} {upload.Type} '{upload.Name}', nothing was changed: {queued.Message}", false));
                                 return results;
@@ -219,6 +230,7 @@ namespace Certify.Providers.DeploymentTasks
                         }
 
                         var commit = await client.CommitTransaction(transaction, cancellationToken);
+                        log?.Debug("{Prefix}: commit of transaction {Transaction:l} {Outcome:l}", LogPrefix, transaction, commit.IsSuccess ? "succeeded" : "failed: " + commit.Message);
                         if (!commit.IsSuccess)
                         {
                             results.Add(new ActionResult($"BIG-IP: failed to {(certExists ? "update" : "add")} certificate and key '{settings.CertName}', nothing was changed: {commit.Message}", false));
@@ -284,16 +296,19 @@ namespace Certify.Providers.DeploymentTasks
             }
             catch (IControlApiException exp)
             {
+                log?.Debug("{Prefix}: {Error:l}", LogPrefix, exp.Message);
                 results.Add(new ActionResult($"BIG-IP: {exp.Message}", false));
                 return results;
             }
             catch (HttpRequestException exp)
             {
+                log?.Debug("{Prefix}: could not connect to {Address:l}: {Error:l}", LogPrefix, settings.Address, DebugLog.Describe(exp));
                 results.Add(new ActionResult($"BIG-IP: could not connect to {settings.Address}: {exp.Message}" + NetworkDevice.ConnectionFailureHint(settings.AllowInvalidTls, "Allow Untrusted BIG-IP Certificate"), false));
                 return results;
             }
             catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                log?.Debug("{Prefix}: request to {Address:l} timed out", LogPrefix, settings.Address);
                 results.Add(new ActionResult($"BIG-IP: request to {settings.Address} timed out.", false));
                 return results;
             }
@@ -340,11 +355,13 @@ namespace Certify.Providers.DeploymentTasks
         private sealed class IControlClient : IDisposable
         {
             private readonly HttpClient _http;
+            private readonly Certify.Models.Providers.ILog _log;
             private string _token;
 
-            public IControlClient(Uri address, bool allowInvalidTls)
+            public IControlClient(Uri address, bool allowInvalidTls, Certify.Models.Providers.ILog log)
             {
-                _http = NetworkDevice.CreateHttpClient(new Uri(address.GetLeftPart(UriPartial.Authority) + "/mgmt/"), allowInvalidTls);
+                _log = log;
+                _http = NetworkDevice.CreateHttpClient(new Uri(address.GetLeftPart(UriPartial.Authority) + "/mgmt/"), allowInvalidTls, log: log, logPrefix: LogPrefix);
             }
 
             /// <summary>
@@ -379,11 +396,13 @@ namespace Certify.Providers.DeploymentTasks
 
                 try
                 {
-                    using var response = await _http.DeleteAsync($"shared/authz/tokens/{Uri.EscapeDataString(_token)}");
+                    using var request = new HttpRequestMessage(HttpMethod.Delete, $"shared/authz/tokens/{Uri.EscapeDataString(_token)}").WithLoggedUrl("shared/authz/tokens/***");
+                    using var response = await _http.SendAsync(request);
                 }
-                catch (Exception)
+                catch (Exception exp)
                 {
                     // the token expires anyway
+                    _log?.Debug("{Prefix}: sign out failed: {Error:l}", LogPrefix, DebugLog.Describe(exp));
                 }
             }
 
@@ -443,8 +462,9 @@ namespace Certify.Providers.DeploymentTasks
                 {
                     using var response = await _http.DeleteAsync($"tm/transaction/{transaction}");
                 }
-                catch (Exception)
+                catch (Exception exp)
                 {
+                    _log?.Debug("{Prefix}: discarding transaction {Transaction:l} failed: {Error:l}", LogPrefix, transaction, DebugLog.Describe(exp));
                 }
             }
 

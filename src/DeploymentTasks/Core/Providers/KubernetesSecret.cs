@@ -45,6 +45,7 @@ namespace Certify.Providers.DeploymentTasks
         private const string TlsSecretType = "kubernetes.io/tls";
         private const string FieldManager = "certify-the-web";
         private const string RestartedAtAnnotation = "kubectl.kubernetes.io/restartedAt";
+        private const string LogPrefix = "Kubernetes";
 
         private static readonly Regex ValidName = new Regex(@"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", RegexOptions.Compiled);
         private static readonly Regex ValidNamespace = new Regex(@"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", RegexOptions.Compiled);
@@ -171,6 +172,11 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             var cert = certificate.Result;
+            log?.Debug("{Prefix}: {Mode:l} to {Server:l}, secret {Secret:l}, workloads to restart: {Workloads:l}, CA certificate set: {HasCa}, allow untrusted server certificate: {AllowInvalidTls}",
+                LogPrefix, apply ? "deploying" : "previewing", credential.Server.ToString(), secretRef,
+                settings.Workloads.Any() ? string.Join(", ", settings.Workloads.Select(w => w.Display)) : "none", credential.CaCertificates != null, credential.AllowInvalidTls);
+            NetworkDevice.LogCertificate(log, LogPrefix, cert);
+
             if (cert == null && apply)
             {
                 results.Add(new ActionResult("No certificate to deploy.", false));
@@ -183,8 +189,10 @@ namespace Certify.Providers.DeploymentTasks
 
             try
             {
-                using var api = new Api(credential);
+                using var api = new Api(credential, log);
+                log?.Debug("{Prefix}: signing in with the token of {Subject:l}", LogPrefix, TokenSubject(credential.Token) ?? "an unknown account (not a service account token)");
 
+                // the secret's data is never logged, only its metadata
                 var existing = await api.Send(HttpMethod.Get, SecretPath(settings.Namespace, settings.SecretName), null, null, cancellationToken);
                 if (existing.Status != HttpStatusCode.NotFound && !existing.IsSuccess)
                 {
@@ -193,11 +201,23 @@ namespace Certify.Providers.DeploymentTasks
                 }
 
                 var secret = existing.IsSuccess ? existing.Body : null;
-                if (secret != null)
+                if (secret == null)
                 {
+                    log?.Debug("{Prefix}: secret {Secret:l} not found, so it will be created", LogPrefix, secretRef);
+                }
+                else
+                {
+                    var annotations = secret["metadata"]?["annotations"] as JsonObject;
+                    log?.Debug("{Prefix}: found secret {Secret:l}: type {Type:l}, immutable: {Immutable:l}, resource version {ResourceVersion:l}, data keys: {Keys:l}, annotations: {Annotations:l}",
+                        LogPrefix, secretRef, (string)secret["type"], secret["immutable"]?.ToJsonString() ?? "false", (string)secret["metadata"]?["resourceVersion"],
+                        secret["data"] is JsonObject data ? string.Join(", ", data.Select(d => d.Key)) : "none",
+                        annotations == null ? "none" : string.Join(", ", annotations.Where(a => a.Key.StartsWith("certifytheweb.com/") || a.Key.StartsWith("cert-manager.io/") || a.Key.StartsWith("meta.helm.sh/"))
+                            .Select(a => $"{a.Key}={a.Value?.ToJsonString()}")));
+
                     var problem = CheckWritable(secret, secretRef, managedCert.Id);
                     if (problem != null)
                     {
+                        log?.Debug("{Prefix}: secret {Secret:l} can't be written: {Problem:l}", LogPrefix, secretRef, problem);
                         results.Add(new ActionResult($"Kubernetes: {problem}", false));
                         return results;
                     }
@@ -212,6 +232,8 @@ namespace Certify.Providers.DeploymentTasks
 
                 // an earlier run may have written this certificate without managing to restart every workload
                 var restartsOwed = upToDate && settings.Workloads.Any() && (string)secret["metadata"]?["annotations"]?[RestartedSerialAnnotation] != leaf.SerialNumber;
+                log?.Debug("{Prefix}: secret holds this certificate: {UpToDate}, workloads restarted for serial {RestartedSerial:l}, restarts owed: {RestartsOwed}",
+                    LogPrefix, upToDate, (string)secret?["metadata"]?["annotations"]?[RestartedSerialAnnotation] ?? "(none)", restartsOwed);
 
                 if (!apply)
                 {
@@ -235,6 +257,7 @@ namespace Certify.Providers.DeploymentTasks
                     foreach (var workload in settings.Workloads)
                     {
                         var found = await api.Send(HttpMethod.Get, WorkloadPath(settings.Namespace, workload), null, null, cancellationToken);
+                        log?.Debug("{Prefix}: {Workload:l} {Outcome:l}", LogPrefix, workload.Display, found.IsSuccess ? "found" : $"not found ({(int)found.Status}): {found.Error}");
                         if (!found.IsSuccess)
                         {
                             results.Add(new ActionResult(found.Status == HttpStatusCode.NotFound
@@ -256,7 +279,9 @@ namespace Certify.Providers.DeploymentTasks
 
                     foreach (var (verb, group, resource, name, display) in needed)
                     {
-                        if (await api.IsAllowed(verb, group, resource, settings.Namespace, name, cancellationToken) == false)
+                        var allowed = await api.IsAllowed(verb, group, resource, settings.Namespace, name, cancellationToken);
+                        log?.Debug("{Prefix}: access review, {Verb:l} {Display:l}: {Outcome:l}", LogPrefix, verb, display, allowed == null ? "review failed, not reported" : allowed == true ? "allowed" : "denied");
+                        if (allowed == false)
                         {
                             results.Add(new ActionResult($"Kubernetes: the service account isn't allowed to {verb} {display} in namespace {settings.Namespace}, which deploying needs. Add the permission to its Role.", false));
                         }
@@ -319,9 +344,12 @@ namespace Certify.Providers.DeploymentTasks
                     var written = await api.Send(HttpMethod.Patch, applyPath, SecretToApply(workloadsRestarted: false), "application/apply-patch+yaml", cancellationToken);
                     if (!written.IsSuccess)
                     {
+                        log?.Debug("{Prefix}: applying secret {Secret:l} failed ({Status}): {Error:l}", LogPrefix, secretRef, (int)written.Status, written.Error);
                         results.Add(new ActionResult($"Kubernetes: could not {(secret == null ? "create" : "update")} secret {secretRef}: {written.Error}", false));
                         return results;
                     }
+
+                    log?.Debug("{Prefix}: applied secret {Secret:l}, serial {Serial:l}, resource version {ResourceVersion:l}", LogPrefix, secretRef, leaf.SerialNumber, (string)written.Body?["metadata"]?["resourceVersion"]);
 
                     results.Add(new ActionResult($"Kubernetes: {(secret == null ? "created" : "updated")} TLS secret {secretRef}.", true));
                 }
@@ -334,6 +362,8 @@ namespace Certify.Providers.DeploymentTasks
                     log?.Information($"Kubernetes: restarting {workload.Display}");
 
                     var restarted = await api.Send(HttpMethod.Patch, WorkloadPath(settings.Namespace, workload), restart, "application/strategic-merge-patch+json", cancellationToken);
+                    log?.Debug("{Prefix}: restart of {Workload:l} at {RestartedAt:l} {Outcome:l}", LogPrefix, workload.Display, restartedAt,
+                        restarted.IsSuccess ? $"accepted, generation {restarted.Body?["metadata"]?["generation"]?.ToJsonString()}" : $"failed ({(int)restarted.Status}): {restarted.Error}");
                     results.Add(restarted.IsSuccess
                         ? new ActionResult($"Kubernetes: restarted {workload.Display}.", true)
                         : new ActionResult($"Kubernetes: the secret was updated, but {workload.Display} could not be restarted: {(restarted.Status == HttpStatusCode.NotFound ? $"there is no {workload.Display} in namespace {settings.Namespace}." : restarted.Error)} Restart it yourself to use the new certificate.", false));
@@ -342,6 +372,7 @@ namespace Certify.Providers.DeploymentTasks
                 if (settings.Workloads.Any() && results.All(r => r.IsSuccess))
                 {
                     // every workload restarted, so record it: the same secret is applied again with the restart annotation
+                    log?.Debug("{Prefix}: recording on secret {Secret:l} that the workloads were restarted for serial {Serial:l}", LogPrefix, secretRef, leaf.SerialNumber);
                     var recorded = await api.Send(HttpMethod.Patch, applyPath, SecretToApply(workloadsRestarted: true), "application/apply-patch+yaml", cancellationToken);
                     if (!recorded.IsSuccess)
                     {
@@ -355,6 +386,7 @@ namespace Certify.Providers.DeploymentTasks
             }
             catch (HttpRequestException exp)
             {
+                log?.Debug("{Prefix}: could not connect to {Server:l}: {Error:l}", LogPrefix, credential.Server.ToString(), DebugLog.Describe(exp));
                 results.Add(new ActionResult(exp.InnerException is AuthenticationException
                     ? $"Kubernetes: could not connect to the API server at {credential.Server}, as its TLS certificate isn't trusted. Set the Cluster CA Certificate of the credential to the cluster's CA certificate."
                     : $"Kubernetes: could not connect to the API server at {credential.Server}: {exp.Message}", false));
@@ -362,6 +394,7 @@ namespace Certify.Providers.DeploymentTasks
             }
             catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                log?.Debug("{Prefix}: request to {Server:l} timed out", LogPrefix, credential.Server.ToString());
                 results.Add(new ActionResult($"Kubernetes: request to the API server at {credential.Server} timed out.", false));
                 return results;
             }
@@ -396,6 +429,30 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// The subject of a service account token (a JWT), e.g. system:serviceaccount:certify:deployer, to log which account signs in. Only the
+        /// payload's sub claim is read: the token itself is never logged. Null if the token isn't a JWT.
+        /// </summary>
+        private static string TokenSubject(string token)
+        {
+            var parts = token.Split('.');
+            if (parts.Length != 3)
+            {
+                return null;
+            }
+
+            try
+            {
+                var payload = parts[1].Replace('-', '+').Replace('_', '/');
+                payload = payload.PadRight(payload.Length + (4 - payload.Length % 4) % 4, '=');
+                return JsonNode.Parse(Convert.FromBase64String(payload))?["sub"] is JsonValue sub && sub.TryGetValue<string>(out var subject) ? subject : null;
+            }
+            catch (Exception exp) when (exp is FormatException || exp is JsonException || exp is ArgumentException || exp is InvalidOperationException)
+            {
+                return null;
+            }
         }
 
         private static string SecretPath(string ns, string name) => $"/api/v1/namespaces/{ns}/secrets/{name}";
@@ -460,19 +517,21 @@ namespace Certify.Providers.DeploymentTasks
             private readonly HttpClient _http;
             private readonly string _server;
 
-            public Api(Credential credential)
+            public Api(Credential credential, Certify.Models.Providers.ILog log)
             {
                 var handler = new HttpClientHandler
                 {
-                    ServerCertificateCustomValidationCallback = (_, certificate, chain, errors) => TlsTrust.IsServerCertificateTrusted(certificate, chain, errors, credential.CaCertificates, credential.AllowInvalidTls)
+                    ServerCertificateCustomValidationCallback = (_, certificate, chain, errors) => TlsTrust.IsServerCertificateTrusted(certificate, chain, errors, credential.CaCertificates, credential.AllowInvalidTls, log, LogPrefix)
                 };
 
-                _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
+                // success bodies (a secret's data, when reading it) and request bodies (the key being written) are never logged
+                _http = new HttpClient(new DebugLog.HttpHandler(log, LogPrefix, handler)) { Timeout = TimeSpan.FromSeconds(60) };
                 _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", credential.Token);
                 _http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
                 // the server may have a path, e.g. when reached through a proxy such as Rancher
                 _server = credential.Server.ToString().TrimEnd('/');
+                log?.Debug("{Prefix}: connecting to {Server:l}", LogPrefix, _server);
             }
 
             public async Task<ApiResponse> Send(HttpMethod method, string path, JsonNode body, string contentType, CancellationToken cancellationToken)

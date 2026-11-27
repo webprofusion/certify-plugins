@@ -26,6 +26,7 @@ namespace Certify.Providers.DeploymentTasks
         public static DeploymentProviderDefinition Definition { get; }
         public DeploymentProviderDefinition GetDefinition(DeploymentProviderDefinition currentDefinition = null) => (currentDefinition ?? Definition);
 
+        private const string LogPrefix = "SonicWall";
         private const int MaxNameLength = 30;
         private static readonly Regex ValidName = new Regex($"^[A-Za-z0-9_][A-Za-z0-9_.-]{{0,{MaxNameLength - 1}}}$", RegexOptions.Compiled);
 
@@ -115,6 +116,10 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             var cert = certificate.Result;
+            log?.Debug("{Prefix}: {Mode:l} to {Address:l}, certificate name '{CertName:l}', delete previous: {DeletePrevious}, take over management: {OverrideAdmin}, allow untrusted device certificate: {AllowInvalidTls}",
+                LogPrefix, apply ? "deploying" : "previewing", settings.Address, settings.CertName, settings.DeletePrevious, settings.OverrideAdmin, settings.AllowInvalidTls);
+            NetworkDevice.LogCertificate(log, LogPrefix, cert);
+
             if (cert == null && apply)
             {
                 results.Add(new ActionResult("No certificate to deploy.", false));
@@ -122,21 +127,30 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             var (username, password) = GetCredentials(execParams).Value;
-            using var client = new SonicOsClient(settings.Address, username, password, settings.AllowInvalidTls);
+            using var client = new SonicOsClient(settings.Address, username, password, settings.AllowInvalidTls, log);
 
             try
             {
                 // a preview never ends another administrator's session
+                log?.Debug("{Prefix}: signing in as '{Username:l}', ending another administrator's session: {Override}", LogPrefix, username, apply && settings.OverrideAdmin);
                 await client.SignIn(apply && settings.OverrideAdmin, cancellationToken);
 
                 try
                 {
                     // previous deployments are named {name}_{yyMMddHHmmss}; a certificate named exactly {name} (e.g. imported by hand) is replaced too
                     var previousName = new Regex($"^{Regex.Escape(settings.CertName)}(_\\d{{12}})?$");
-                    var previous = (await client.ListCertificates(cancellationToken)).Where(n => previousName.IsMatch(n)).Distinct().ToList();
-                    var references = (await client.FindReferences(cancellationToken)).Where(r => previous.Contains(r.Certificate)).ToList();
+                    var all = await client.ListCertificates(cancellationToken);
+                    var previous = all.Where(n => previousName.IsMatch(n)).Distinct().ToList();
+                    var allReferences = await client.FindReferences(cancellationToken);
+                    var references = allReferences.Where(r => previous.Contains(r.Certificate)).ToList();
 
                     var newName = $"{settings.CertName}_{DateTime.UtcNow:yyMMddHHmmss}";
+
+                    log?.Debug("{Prefix}: found {Count} certificates, previous certificates matching '{CertName:l}': {Previous:l}", LogPrefix, all.Count, settings.CertName,
+                        previous.Any() ? string.Join(", ", previous.Select(p => $"'{p}'")) : "none");
+                    log?.Debug("{Prefix}: certificates in use: {References:l}; to switch to '{NewName:l}': {ToSwitch:l}", LogPrefix,
+                        allReferences.Any() ? string.Join(", ", allReferences.Select(r => $"{r.Setting} '{r.Certificate}'")) : "none", newName,
+                        references.Any() ? string.Join(", ", references.Select(r => r.Setting.ToString())) : "none");
 
                     if (!apply)
                     {
@@ -164,6 +178,7 @@ namespace Certify.Providers.DeploymentTasks
                     log?.Information($"SonicWall: importing certificate as '{newName}' on {settings.Address}");
 
                     var import = await client.ImportCertificate(newName, cert, cancellationToken);
+                    log?.Debug("{Prefix}: import of certificate '{NewName:l}' {Outcome:l}", LogPrefix, newName, import.IsSuccess ? "succeeded" : $"failed (HTTP {(int)import.StatusCode}): " + import.Message);
                     if (!import.IsSuccess)
                     {
                         results.Add(new ActionResult($"SonicWall: failed to import certificate '{newName}', nothing was changed: {import.Message}", false));
@@ -178,6 +193,7 @@ namespace Certify.Providers.DeploymentTasks
                         log?.Information($"SonicWall: switching {reference.Description} from '{reference.Certificate}' to '{newName}'");
 
                         var result = await client.MoveReference(reference, newName, cancellationToken);
+                        log?.Debug("{Prefix}: switching {Setting} to '{NewName:l}' {Outcome:l}", LogPrefix, reference.Setting, newName, result.IsSuccess ? "succeeded" : $"failed (HTTP {(int)result.StatusCode}): " + result.Message);
                         if (result.IsSuccess)
                         {
                             moved.Add(reference);
@@ -192,14 +208,17 @@ namespace Certify.Providers.DeploymentTasks
                     SonicOsResult commit;
                     try
                     {
+                        log?.Debug("{Prefix}: saving changes", LogPrefix);
                         commit = await client.CommitPending(cancellationToken);
                     }
                     catch (Exception exp) when (moved.Any(r => r.Setting == ReferenceSetting.HttpsManagement) && (exp is HttpRequestException || (exp is TaskCanceledException && !cancellationToken.IsCancellationRequested)))
                     {
+                        log?.Debug("{Prefix}: connection closed while saving the HTTPS management certificate switch: {Error:l}", LogPrefix, DebugLog.Describe(exp));
                         results.Add(new ActionResult($"SonicWall: the connection closed while saving the switch of the HTTPS management certificate to '{newName}', which can happen as the firewall restarts its management web server. Check the SonicWall uses '{newName}'. The previous certificate was kept.", false));
                         return results;
                     }
 
+                    log?.Debug("{Prefix}: saving changes {Outcome:l}", LogPrefix, commit.IsSuccess ? "succeeded" : $"failed (HTTP {(int)commit.StatusCode}): " + commit.Message);
                     if (!commit.IsSuccess)
                     {
                         results.Add(new ActionResult($"SonicWall: could not save the changes, so the SonicWall still uses the previous certificate: {commit.Message}", false));
@@ -208,6 +227,11 @@ namespace Certify.Providers.DeploymentTasks
 
                     if (settings.DeletePrevious)
                     {
+                        if (stillUsed.Any())
+                        {
+                            log?.Debug("{Prefix}: keeping previous certificates still in use: {StillUsed:l}", LogPrefix, string.Join(", ", stillUsed.Select(p => $"'{p}'")));
+                        }
+
                         await DeletePrevious(client, previous.Where(p => !stillUsed.Contains(p)).ToList(), results, log, cancellationToken);
                     }
 
@@ -233,16 +257,19 @@ namespace Certify.Providers.DeploymentTasks
             }
             catch (SonicOsApiException exp)
             {
+                log?.Debug("{Prefix}: {Error:l}", LogPrefix, exp.Message);
                 results.Add(new ActionResult($"SonicWall: {exp.Message}", false));
                 return results;
             }
             catch (HttpRequestException exp)
             {
+                log?.Debug("{Prefix}: could not connect to {Address:l}: {Error:l}", LogPrefix, settings.Address, DebugLog.Describe(exp));
                 results.Add(new ActionResult($"SonicWall: could not connect to {settings.Address}: {exp.Message}" + NetworkDevice.ConnectionFailureHint(settings.AllowInvalidTls, "Allow Untrusted SonicWall Certificate"), false));
                 return results;
             }
             catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                log?.Debug("{Prefix}: request to {Address:l} timed out", LogPrefix, settings.Address);
                 results.Add(new ActionResult($"SonicWall: request to {settings.Address} timed out.", false));
                 return results;
             }
@@ -257,6 +284,7 @@ namespace Certify.Providers.DeploymentTasks
             foreach (var old in previous)
             {
                 var result = await client.DeleteCertificate(old, cancellationToken);
+                log?.Debug("{Prefix}: deleting previous certificate '{Name:l}' {Outcome:l}", LogPrefix, old, result.IsSuccess ? "succeeded" : $"failed (HTTP {(int)result.StatusCode}): " + result.Message);
                 if (result.IsSuccess)
                 {
                     deleted++;
@@ -272,6 +300,7 @@ namespace Certify.Providers.DeploymentTasks
             if (deleted > 0)
             {
                 var commit = await client.CommitPending(cancellationToken);
+                log?.Debug("{Prefix}: saving deletion of {Count} previous certificates {Outcome:l}", LogPrefix, deleted, commit.IsSuccess ? "succeeded" : $"failed (HTTP {(int)commit.StatusCode}): " + commit.Message);
                 if (!commit.IsSuccess)
                 {
                     var msg = $"SonicWall: could not save the deletion of the previous certificate: {commit.Message}";
@@ -332,11 +361,13 @@ namespace Certify.Providers.DeploymentTasks
         private sealed class SonicOsClient : IDisposable
         {
             private readonly HttpClient _http;
+            private readonly Certify.Models.Providers.ILog _log;
             private bool _signedIn;
 
-            public SonicOsClient(Uri address, string username, string password, bool allowInvalidTls)
+            public SonicOsClient(Uri address, string username, string password, bool allowInvalidTls, Certify.Models.Providers.ILog log)
             {
-                _http = NetworkDevice.CreateHttpClient(new Uri(address.GetLeftPart(UriPartial.Authority) + "/api/sonicos/"), allowInvalidTls, new NetworkCredential(username, password));
+                _log = log;
+                _http = NetworkDevice.CreateHttpClient(new Uri(address.GetLeftPart(UriPartial.Authority) + "/api/sonicos/"), allowInvalidTls, new NetworkCredential(username, password), log: log, logPrefix: LogPrefix);
             }
 
             public async Task SignIn(bool overrideAdmin, CancellationToken cancellationToken)
@@ -362,9 +393,10 @@ namespace Certify.Providers.DeploymentTasks
                     // also discards anything not committed
                     await Send(HttpMethod.Delete, "auth", null, CancellationToken.None);
                 }
-                catch (Exception)
+                catch (Exception exp)
                 {
                     // the session ends anyway after a period of inactivity
+                    _log?.Debug("{Prefix}: sign out failed: {Error:l}", LogPrefix, DebugLog.Describe(exp));
                 }
             }
 
@@ -376,6 +408,7 @@ namespace Certify.Providers.DeploymentTasks
                 var result = await Send(HttpMethod.Post, "config-mode", null, cancellationToken);
                 if (!result.IsSuccess)
                 {
+                    _log?.Debug("{Prefix}: could not enter config mode (HTTP {Status}: {Message:l}), starting a management session first", LogPrefix, (int)result.StatusCode, result.Message);
                     await Send(HttpMethod.Post, "start-management", null, cancellationToken);
                     result = await Send(HttpMethod.Post, "config-mode", null, cancellationToken);
                 }
@@ -447,6 +480,7 @@ namespace Certify.Providers.DeploymentTasks
 
                 if (result.StatusCode == HttpStatusCode.NotFound || result.StatusCode == HttpStatusCode.MethodNotAllowed)
                 {
+                    _log?.Debug("{Prefix}: import endpoint returned HTTP {Status}, using the import for SonicOS before 7.3", LogPrefix, (int)result.StatusCode);
                     using var legacy = NetworkDevice.MultipartForm(("file", $"{name}.p12", pfx));
                     result = await Send(HttpMethod.Put, $"import/certificates/cert-key-pair/name/{name}/password/{password}", legacy, cancellationToken);
                 }
@@ -465,8 +499,12 @@ namespace Certify.Providers.DeploymentTasks
                 var pending = await Send(HttpMethod.Get, "config/pending", null, cancellationToken);
                 if (pending.IsSuccess && pending.Body is JsonObject changes && !changes.Any(c => c.Key != "status"))
                 {
+                    _log?.Debug("{Prefix}: no pending changes to commit", LogPrefix);
                     return pending;
                 }
+
+                _log?.Debug("{Prefix}: committing pending changes{Sections:l}", LogPrefix,
+                    pending.Body is JsonObject pendingChanges ? ": " + string.Join(", ", pendingChanges.Where(c => c.Key != "status").Select(c => c.Key)) : "");
 
                 return await Send(HttpMethod.Post, "config/pending", null, cancellationToken);
             }
@@ -510,8 +548,16 @@ namespace Certify.Providers.DeploymentTasks
 
             private async Task<SonicOsResult> Send(HttpMethod method, string path, HttpContent content, CancellationToken cancellationToken)
             {
+                // the legacy certificate import carries the PFX passphrase in its path
+                var passwordAt = path.IndexOf("/password/", StringComparison.Ordinal);
+                var shownPath = passwordAt < 0 ? path : path[..passwordAt] + "/password/***";
+
                 using var request = new HttpRequestMessage(method, path) { Content = content };
                 request.Headers.Accept.ParseAdd("application/json");
+                if (passwordAt >= 0)
+                {
+                    request.WithLoggedUrl(new Uri(_http.BaseAddress, shownPath).ToString());
+                }
 
                 using var response = await _http.SendAsync(request, cancellationToken);
                 var text = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -521,9 +567,11 @@ namespace Certify.Providers.DeploymentTasks
                 {
                     json = string.IsNullOrWhiteSpace(text) ? null : JsonNode.Parse(text);
                 }
-                catch (System.Text.Json.JsonException)
+                catch (System.Text.Json.JsonException exp)
                 {
                     // not a SonicOS API response, e.g. the address is not the SonicWall management interface
+                    _log?.Debug("{Prefix}: response to '{Path:l}' is not JSON ({ContentType:l}, {Length} characters): {Error:l}", LogPrefix, shownPath,
+                        response.Content.Headers.ContentType?.ToString() ?? "no content type", text.Length, exp.Message);
                 }
 
                 var messages = ((json as JsonObject)?["status"]?["info"] as JsonArray ?? new JsonArray())
@@ -544,14 +592,16 @@ namespace Certify.Providers.DeploymentTasks
                         return new SonicOsResult(false, response.StatusCode, message, null);
                     }
 
-                    // the legacy certificate import carries the PFX passphrase in its path
-                    var passwordAt = path.IndexOf("/password/", StringComparison.Ordinal);
-                    var shownPath = passwordAt < 0 ? path : path[..passwordAt] + "/password/***";
-
                     throw new SonicOsApiException($"unexpected response to '{shownPath}' (HTTP {(int)response.StatusCode}). Check the SonicWall Address is the management address, including the management HTTPS port.");
                 }
 
                 var failed = (json as JsonObject)?["status"]?["success"] is JsonValue success && success.TryGetValue<bool>(out var ok) && !ok;
+                if (failed && response.IsSuccessStatusCode)
+                {
+                    // failures with a success status code, whose body the request log leaves out
+                    _log?.Debug("{Prefix}: {Method} '{Path:l}' failed: {Message:l}", LogPrefix, method, shownPath, message);
+                }
+
                 return new SonicOsResult(response.IsSuccessStatusCode && !failed, response.StatusCode, message, json);
             }
 

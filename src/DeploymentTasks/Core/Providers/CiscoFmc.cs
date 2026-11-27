@@ -37,6 +37,8 @@ namespace Certify.Providers.DeploymentTasks
 
         private static readonly Version MinimumVersion = new Version(7, 7);
 
+        private const string LogPrefix = "Cisco FMC";
+
         static CiscoFmc()
         {
             Definition = new DeploymentProviderDefinition
@@ -123,6 +125,11 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             var cert = certificate.Result;
+            log?.Debug("{Prefix}: {Mode:l} to {Address:l}, enrollment '{Enrollment:l}', devices: {Devices:l}, domain: {Domain:l}, allow untrusted management center certificate: {AllowInvalidTls}",
+                LogPrefix, apply ? "deploying" : "previewing", settings.Address, settings.EnrollmentName,
+                settings.Devices.Count == 0 ? "(none)" : Quoted(settings.Devices), settings.Domain ?? "(Global)", settings.AllowInvalidTls);
+            NetworkDevice.LogCertificate(log, LogPrefix, cert);
+
             if (cert == null && apply)
             {
                 results.Add(new ActionResult("No certificate to deploy.", false));
@@ -133,7 +140,7 @@ namespace Certify.Providers.DeploymentTasks
             var name = settings.EnrollmentName;
             var updated = false;
 
-            using var client = new FmcClient(settings.Address, settings.AllowInvalidTls, username, password);
+            using var client = new FmcClient(settings.Address, settings.AllowInvalidTls, username, password, log);
 
             JsonObject enrollment = null;
 
@@ -143,9 +150,11 @@ namespace Certify.Providers.DeploymentTasks
 
             try
             {
+                log?.Debug("{Prefix}: signing in as '{Username:l}'", LogPrefix, username);
                 await client.SignIn(cancellationToken);
 
                 var version = await client.GetServerVersion(cancellationToken);
+                log?.Debug("{Prefix}: management center version {Version:l}", LogPrefix, version?.ToString() ?? "not reported");
                 if (version != null && version < MinimumVersion)
                 {
                     results.Add(new ActionResult($"Cisco FMC: the management center is version {version}. Installing certificates on devices through its REST API needs version {MinimumVersion} or later.", false));
@@ -156,6 +165,8 @@ namespace Certify.Providers.DeploymentTasks
 
                 enrollment = await client.FindEnrollment(name, cancellationToken);
                 var enrollmentType = enrollment?["enrollmentType"]?.ToString();
+                log?.Debug("{Prefix}: enrollment '{Name:l}' {Found:l}", LogPrefix, name,
+                    enrollment != null ? $"found, ID {enrollment["id"]}, type {enrollmentType ?? "unknown"}" : "not found, so will be added");
                 if (enrollment != null && !string.Equals(enrollmentType, "PKCS12", StringComparison.OrdinalIgnoreCase))
                 {
                     results.Add(new ActionResult($"Cisco FMC: certificate enrollment '{name}' is a {enrollmentType ?? "unknown"} enrollment. This task only replaces PKCS12 enrollments: use a new enrollment name, and the task adds it.", false));
@@ -163,6 +174,7 @@ namespace Certify.Providers.DeploymentTasks
                 }
 
                 var devices = await client.ListDevices(cancellationToken);
+                log?.Debug("{Prefix}: found {Count} devices: {Devices:l}", LogPrefix, devices.Count, devices.Count == 0 ? "none" : string.Join(", ", devices.Select(d => $"'{d.Name}' ({d.Id})")));
                 var missing = settings.Devices.Where(d => !devices.Any(device => string.Equals(device.Name, d, StringComparison.OrdinalIgnoreCase))).ToList();
                 if (missing.Any())
                 {
@@ -174,7 +186,16 @@ namespace Certify.Providers.DeploymentTasks
                 var installedOn = enrollmentId == null ? new List<FmcDevice>() : await client.DevicesWithEnrollment(devices, enrollmentId, cancellationToken);
                 var newDevices = devices.Where(d => settings.Devices.Contains(d.Name, StringComparer.OrdinalIgnoreCase) && !installedOn.Contains(d)).ToList();
 
-                var upToDate = cert != null && enrollment != null && StoredThumbprints(enrollment).Contains(Thumbprint(cert.CertPem));
+                var stored = cert != null && enrollment != null ? StoredThumbprints(enrollment) : new List<string>();
+                var upToDate = cert != null && enrollment != null && stored.Contains(Thumbprint(cert.CertPem));
+                log?.Debug("{Prefix}: enrollment installed on: {InstalledOn:l}; to install on: {NewDevices:l}", LogPrefix,
+                    installedOn.Count == 0 ? "none" : Quoted(installedOn.Select(d => d.Name)), newDevices.Count == 0 ? "none" : Quoted(newDevices.Select(d => d.Name)));
+                if (cert != null && enrollment != null)
+                {
+                    log?.Debug("{Prefix}: enrollment certificates: {Stored:l}; {Decision:l}", LogPrefix,
+                        stored.Count == 0 ? "none readable (masked or not added by this task)" : string.Join(", ", stored),
+                        upToDate ? "it already has this certificate, so it is not replaced" : "its certificate will be replaced");
+                }
 
                 if (!apply)
                 {
@@ -199,6 +220,7 @@ namespace Certify.Providers.DeploymentTasks
                 if (!upToDate)
                 {
                     var pkcs12 = CreatePkcs12(cert);
+                    log?.Debug("{Prefix}: PKCS12 file is {Size} bytes", LogPrefix, pkcs12.Data.Length);
                     if (pkcs12.Data.Length > MaxPkcs12Size)
                     {
                         results.Add(new ActionResult($"Cisco FMC: the certificate and its chain are {pkcs12.Data.Length / 1024} KB as a PKCS12 file, larger than the management center accepts (24 KB). Nothing was changed.", false));
@@ -209,6 +231,7 @@ namespace Certify.Providers.DeploymentTasks
 
                     enrollmentId = await client.SaveEnrollment(name, enrollment, pkcs12.Data, pkcs12.Passphrase, cancellationToken);
                     updated = true;
+                    log?.Debug("{Prefix}: enrollment '{Name:l}' saved, ID {EnrollmentId:l}", LogPrefix, name, enrollmentId);
                 }
 
                 var installed = new List<FmcDevice>();
@@ -219,6 +242,7 @@ namespace Certify.Providers.DeploymentTasks
                     log?.Information($"Cisco FMC: installing certificate enrollment '{name}' on device '{device.Name}'");
 
                     var error = await client.InstallOnDevice(device, enrollmentId, isNew ? "ENROLL" : "RE_ENROLL", TaskTimeout, cancellationToken);
+                    log?.Debug("{Prefix}: {Action:l} on device '{Device:l}' {Outcome:l}", LogPrefix, isNew ? "ENROLL" : "RE_ENROLL", device.Name, error == null ? "succeeded" : "failed: " + error);
                     if (error == null)
                     {
                         installed.Add(device);
@@ -252,16 +276,19 @@ namespace Certify.Providers.DeploymentTasks
             }
             catch (FmcApiException exp)
             {
+                log?.Debug("{Prefix}: {Error:l}", LogPrefix, exp.Message);
                 results.Add(new ActionResult(failure(exp.Message), false));
                 return results;
             }
             catch (HttpRequestException exp)
             {
+                log?.Debug("{Prefix}: could not connect to {Address:l}: {Error:l}", LogPrefix, settings.Address, DebugLog.Describe(exp));
                 results.Add(new ActionResult(failure($"could not connect to {settings.Address}: {exp.Message}" + NetworkDevice.ConnectionFailureHint(settings.AllowInvalidTls, "Allow Untrusted Management Center Certificate")), false));
                 return results;
             }
             catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                log?.Debug("{Prefix}: request to {Address:l} timed out", LogPrefix, settings.Address);
                 results.Add(new ActionResult(failure($"request to {settings.Address} timed out."), false));
                 return results;
             }
@@ -406,6 +433,7 @@ namespace Certify.Providers.DeploymentTasks
             private const int PageSize = 1000;
 
             private readonly HttpClient _http;
+            private readonly Certify.Models.Providers.ILog _log;
             private readonly string _username;
             private readonly string _password;
             private string _accessToken;
@@ -413,9 +441,10 @@ namespace Certify.Providers.DeploymentTasks
             private List<(string Name, string Id)> _domains = new();
             private string _domainId;
 
-            public FmcClient(Uri address, bool allowInvalidTls, string username, string password)
+            public FmcClient(Uri address, bool allowInvalidTls, string username, string password, Certify.Models.Providers.ILog log)
             {
-                _http = NetworkDevice.CreateHttpClient(new Uri(address.GetLeftPart(UriPartial.Authority) + "/api/"), allowInvalidTls);
+                _log = log;
+                _http = NetworkDevice.CreateHttpClient(new Uri(address.GetLeftPart(UriPartial.Authority) + "/api/"), allowInvalidTls, log: log, logPrefix: LogPrefix);
                 _username = username;
                 _password = password;
             }
@@ -449,12 +478,15 @@ namespace Certify.Providers.DeploymentTasks
                         _domains.Add((domain["name"]?.ToString(), domain["uuid"]?.ToString()));
                     }
                 }
-                catch (System.Text.Json.JsonException)
+                catch (System.Text.Json.JsonException exp)
                 {
                     // domains are only needed to choose a domain by name
+                    _log?.Debug("{Prefix}: could not read the DOMAINS header: {Error:l}", LogPrefix, DebugLog.Describe(exp));
                 }
 
                 _domainId ??= _defaultDomainId;
+                _log?.Debug("{Prefix}: signed in, default domain {DefaultDomain:l}, domains: {Domains:l}", LogPrefix, _defaultDomainId ?? "(none)",
+                    _domains.Count == 0 ? "none listed" : string.Join(", ", _domains.Select(d => $"'{d.Name}' ({d.Id})")));
             }
 
             /// <summary>
@@ -476,6 +508,7 @@ namespace Certify.Providers.DeploymentTasks
                 catch (Exception exp) when (exp is HttpRequestException || exp is TaskCanceledException)
                 {
                     // the token expires by itself
+                    _log?.Debug("{Prefix}: sign out failed: {Error:l}", LogPrefix, DebugLog.Describe(exp));
                 }
 
                 _accessToken = null;
@@ -501,6 +534,7 @@ namespace Certify.Providers.DeploymentTasks
                 if (name == null)
                 {
                     _domainId = _domains.FirstOrDefault(d => string.Equals(d.Name, "Global", StringComparison.OrdinalIgnoreCase)).Id ?? _defaultDomainId;
+                    _log?.Debug("{Prefix}: using the Global domain {DomainId:l}", LogPrefix, _domainId ?? "(none)");
                     return;
                 }
 
@@ -511,6 +545,7 @@ namespace Certify.Providers.DeploymentTasks
                 }
 
                 _domainId = domain.Id;
+                _log?.Debug("{Prefix}: using domain '{Domain:l}' {DomainId:l}", LogPrefix, domain.Name, _domainId);
             }
 
             /// <summary>
@@ -629,6 +664,7 @@ namespace Certify.Providers.DeploymentTasks
                 }
 
                 var taskId = result.Body?["metadata"]?["task"]?["id"]?.ToString();
+                _log?.Debug("{Prefix}: {Action:l} of enrollment {EnrollmentId:l} on device '{Device:l}' started, task {TaskId:l}", LogPrefix, action, enrollmentId, device.Name, string.IsNullOrEmpty(taskId) ? "(none returned)" : taskId);
                 if (!string.IsNullOrEmpty(taskId))
                 {
                     var error = await WaitForTask(taskId, timeout, cancellationToken);
@@ -638,7 +674,9 @@ namespace Certify.Providers.DeploymentTasks
                     }
                 }
 
-                return await IsInstalled(device, enrollmentId, cancellationToken) ? null : "the management center reported the task finished, but the certificate isn't listed on the device. Check it under Devices > Certificates.";
+                var isInstalled = await IsInstalled(device, enrollmentId, cancellationToken);
+                _log?.Debug("{Prefix}: enrollment {EnrollmentId:l} {Listed:l} on device '{Device:l}'", LogPrefix, enrollmentId, isInstalled ? "is listed" : "is not listed", device.Name);
+                return isInstalled ? null : "the management center reported the task finished, but the certificate isn't listed on the device. Check it under Devices > Certificates.";
             }
 
             /// <summary>
@@ -660,6 +698,7 @@ namespace Certify.Providers.DeploymentTasks
                         if (result.Status == HttpStatusCode.NotFound && DateTime.UtcNow < deadline)
                         {
                             // the task may not be listed yet
+                            _log?.Debug("{Prefix}: task {TaskId:l} not listed yet", LogPrefix, taskId);
                             continue;
                         }
 
@@ -667,6 +706,8 @@ namespace Certify.Providers.DeploymentTasks
                     }
 
                     var status = result.Body["status"]?.ToString()?.Trim().ToUpperInvariant() ?? "";
+                    _log?.Debug("{Prefix}: task {TaskId:l} status {Status:l}: {Message:l}", LogPrefix, taskId, status.Length == 0 ? "(none)" : status,
+                        result.Body["message"]?.ToString() ?? result.Body["description"]?.ToString() ?? "");
                     if (status.Contains("FAIL") || status.Contains("ERROR"))
                     {
                         var details = new[] { result.Body["message"]?.ToString(), result.Body["description"]?.ToString() }.Where(d => !string.IsNullOrWhiteSpace(d)).Distinct().ToList();
@@ -747,6 +788,7 @@ namespace Certify.Providers.DeploymentTasks
                     {
                         // the REST API allows 120 requests a minute
                         var wait = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(10);
+                        _log?.Debug("{Prefix}: rate limited, retrying in {Wait} seconds (attempt {Attempt})", LogPrefix, Math.Min(wait.TotalSeconds, 60), attempt);
                         await Task.Delay(wait < TimeSpan.FromMinutes(1) ? wait : TimeSpan.FromMinutes(1), cancellationToken);
                         continue;
                     }
@@ -755,6 +797,7 @@ namespace Certify.Providers.DeploymentTasks
                     {
                         // the access token expires after 30 minutes
                         signedInAgain = true;
+                        _log?.Debug("{Prefix}: access token rejected, signing in again", LogPrefix);
                         await SignIn(cancellationToken);
                         continue;
                     }

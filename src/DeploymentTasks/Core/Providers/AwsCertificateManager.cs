@@ -34,6 +34,8 @@ namespace Certify.Providers.DeploymentTasks
         /// </summary>
         public const string ManagedCertificateTag = "certify:managed-certificate-id";
 
+        private const string LogPrefix = "AWS Certificate Manager";
+
         private static readonly Regex ValidArn = new Regex(@"^arn:[\w+=/,.@-]+:acm:([a-z0-9-]+):[0-9]{12}:certificate/[\w+=,.@-]+$", RegexOptions.Compiled);
 
         private static readonly string[] Permissions = { "acm:ListCertificates", "acm:ListTagsForCertificate", "acm:DescribeCertificate", "acm:ImportCertificate", "acm:AddTagsToCertificate" };
@@ -140,6 +142,11 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             var cert = certificate.Result;
+            log?.Debug("{Prefix}: {Mode:l} to region {Region:l}{RegionSource:l}, certificate ARN: {Arn:l}, endpoint: {Endpoint:l}, managed certificate {ManagedCertificateId:l}",
+                LogPrefix, apply ? "deploying" : "previewing", settings.Region, settings.RegionSetting == null ? " (from the certificate ARN)" : "",
+                settings.Arn ?? "(none, find by tag)", settings.Endpoint?.ToString() ?? "(standard)", managedCert.Id);
+            NetworkDevice.LogCertificate(log, LogPrefix, cert);
+
             if (cert == null && apply)
             {
                 results.Add(new ActionResult("No certificate to deploy.", false));
@@ -152,6 +159,7 @@ namespace Certify.Providers.DeploymentTasks
             if (leaf != null)
             {
                 keyAlgorithm = KeyAlgorithmOf(leaf);
+                log?.Debug("{Prefix}: certificate key algorithm: {KeyAlgorithm:l}", LogPrefix, keyAlgorithm ?? "(not supported by ACM)");
                 if (keyAlgorithm == null)
                 {
                     results.Add(new ActionResult("AWS Certificate Manager: the certificate's key type isn't supported by ACM, which supports RSA 1024 to 4096 bit keys and EC P-256, P-384 and P-521 keys.", false));
@@ -164,13 +172,14 @@ namespace Certify.Providers.DeploymentTasks
 
             try
             {
-                using var client = new AmazonCertificateManagerClient(await Aws.SignIn(accessKey, region, cancellationToken), Aws.Configure(new AmazonCertificateManagerConfig(), region, settings.Endpoint));
+                using var client = Aws.LogRequests(new AmazonCertificateManagerClient(await Aws.SignIn(accessKey, region, cancellationToken, log, LogPrefix), Aws.Configure(new AmazonCertificateManagerConfig(), region, settings.Endpoint)), log, LogPrefix);
 
                 // the certificate to re-import, if there is one
                 CertificateDetail existing;
                 if (settings.Arn != null)
                 {
                     existing = await Describe(client, settings.Arn, cancellationToken);
+                    LogExisting(log, settings.Arn, existing);
                     if (existing == null)
                     {
                         results.Add(new ActionResult($"AWS Certificate Manager: there is no certificate {settings.Arn}. Check the Certificate ARN, and that the access key belongs to the same AWS account.", false));
@@ -187,6 +196,10 @@ namespace Certify.Providers.DeploymentTasks
                 {
                     var found = await FindByTag(client, managedCert.Id, DomainNames(leaf, managedCert), log, cancellationToken);
                     existing = found == null ? null : await Describe(client, found, cancellationToken);
+                    if (found != null)
+                    {
+                        LogExisting(log, found, existing);
+                    }
                 }
 
                 if (existing != null && keyAlgorithm != null && !SameKeyAlgorithm(existing.KeyAlgorithm?.Value, keyAlgorithm))
@@ -197,6 +210,11 @@ namespace Certify.Providers.DeploymentTasks
 
                 var upToDate = existing != null && leaf != null && SameSerial(existing.Serial, leaf.SerialNumber);
                 var usedBy = existing == null ? "" : UsedBy(existing);
+                log?.Debug("{Prefix}: {Decision:l}", LogPrefix, existing == null
+                    ? "no existing certificate to re-import, will import a new certificate tagged " + ManagedCertificateTag + "=" + managedCert.Id
+                    : upToDate
+                        ? $"certificate {existing.CertificateArn} already has serial number {leaf.SerialNumber}, nothing to change"
+                        : $"will re-import certificate {existing.CertificateArn} (serial {existing.Serial ?? "unknown"}) with the new certificate (serial {leaf?.SerialNumber ?? "none issued yet"})");
 
                 if (!apply)
                 {
@@ -244,7 +262,11 @@ namespace Certify.Providers.DeploymentTasks
                     ? $"AWS Certificate Manager: re-importing certificate {existing.CertificateArn}"
                     : $"AWS Certificate Manager: importing a new certificate in {region}");
 
+                log?.Debug("{Prefix}: importing certificate with {Intermediates} intermediate certificates, key algorithm {KeyAlgorithm:l}{Tag:l}", LogPrefix,
+                    cert.Intermediates.Count, keyAlgorithm, existing == null ? $", tagged {ManagedCertificateTag}={managedCert.Id}" : "");
+
                 var response = await client.ImportCertificateAsync(request, cancellationToken);
+                log?.Debug("{Prefix}: import returned certificate ARN {Arn:l}", LogPrefix, response.CertificateArn);
 
                 results.Add(new ActionResult(existing != null
                     ? $"AWS Certificate Manager: re-imported certificate {response.CertificateArn}{usedBy}."
@@ -254,16 +276,19 @@ namespace Certify.Providers.DeploymentTasks
             }
             catch (AmazonServiceException exp)
             {
+                Aws.LogError(log, LogPrefix, exp);
                 results.Add(new ActionResult($"AWS Certificate Manager: {Aws.DescribeError(exp, Permissions)}", false));
                 return results;
             }
             catch (Exception exp) when (exp is AmazonClientException || exp is HttpRequestException)
             {
+                Aws.LogError(log, LogPrefix, exp);
                 results.Add(new ActionResult($"AWS Certificate Manager: could not connect to ACM in {region}: {exp.Message}", false));
                 return results;
             }
             catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                log?.Debug("{Prefix}: request to ACM in {Region:l} timed out", LogPrefix, region);
                 results.Add(new ActionResult($"AWS Certificate Manager: request to ACM in {region} timed out.", false));
                 return results;
             }
@@ -288,7 +313,10 @@ namespace Certify.Providers.DeploymentTasks
         private static async Task<string> FindByTag(AmazonCertificateManagerClient client, string managedCertificateId, HashSet<string> domains, ILog log, CancellationToken cancellationToken)
         {
             var candidates = new List<CertificateSummary>();
+            var listed = 0;
             string nextToken = null;
+
+            log?.Debug("{Prefix}: looking for an imported certificate tagged {Tag:l}={ManagedCertificateId:l}, among those for {Domains:l}", LogPrefix, ManagedCertificateTag, managedCertificateId, string.Join(", ", domains));
 
             do
             {
@@ -302,14 +330,20 @@ namespace Certify.Providers.DeploymentTasks
                     .Where(c => c.Type == CertificateType.IMPORTED)
                     .Where(c => domains.Contains(c.DomainName ?? "") || (c.SubjectAlternativeNameSummaries ?? new List<string>()).Any(domains.Contains)));
 
+                listed += page.CertificateSummaryList?.Count ?? 0;
                 nextToken = page.NextToken;
             }
             while (!string.IsNullOrEmpty(nextToken));
+
+            log?.Debug("{Prefix}: {Listed} certificates in the region, {Count} imported ones sharing a domain name: {Candidates:l}", LogPrefix, listed, candidates.Count,
+                candidates.Count == 0 ? "none" : string.Join(", ", candidates.Select(c => $"{c.CertificateArn} ({c.DomainName})")));
 
             var tagged = new List<CertificateSummary>();
             foreach (var candidate in candidates)
             {
                 var tags = await client.ListTagsForCertificateAsync(new ListTagsForCertificateRequest { CertificateArn = candidate.CertificateArn }, cancellationToken);
+                var owner = tags.Tags?.FirstOrDefault(t => t.Key == ManagedCertificateTag)?.Value;
+                log?.Debug("{Prefix}: certificate {Arn:l} {Tag:l} tag: {Owner:l}", LogPrefix, candidate.CertificateArn, ManagedCertificateTag, owner ?? "(none)");
                 if (tags.Tags?.Any(t => t.Key == ManagedCertificateTag && t.Value == managedCertificateId) == true)
                 {
                     tagged.Add(candidate);
@@ -321,7 +355,26 @@ namespace Certify.Providers.DeploymentTasks
                 log?.Warning($"AWS Certificate Manager: {tagged.Count} certificates are tagged with this managed certificate, using the most recently imported one. Set the Certificate ARN to choose which one is re-imported.");
             }
 
-            return tagged.OrderByDescending(c => c.ImportedAt ?? DateTime.MinValue).FirstOrDefault()?.CertificateArn;
+            var chosen = tagged.OrderByDescending(c => c.ImportedAt ?? DateTime.MinValue).FirstOrDefault()?.CertificateArn;
+            log?.Debug("{Prefix}: {Found:l}", LogPrefix, chosen == null ? "no certificate is tagged with this managed certificate" : $"using tagged certificate {chosen}");
+
+            return chosen;
+        }
+
+        /// <summary>
+        /// Log the certificate found to re-import, or that there is none
+        /// </summary>
+        private static void LogExisting(ILog log, string arn, CertificateDetail existing)
+        {
+            if (existing == null)
+            {
+                log?.Debug("{Prefix}: certificate {Arn:l} not found", LogPrefix, arn);
+                return;
+            }
+
+            log?.Debug("{Prefix}: found certificate {Arn:l}: type {Type:l}, status {Status:l}, domain {Domain:l}, key algorithm {KeyAlgorithm:l}, serial {Serial:l}, expires {NotAfter:u}, in use by {InUseCount}: {InUseBy:l}",
+                LogPrefix, existing.CertificateArn, existing.Type?.Value, existing.Status?.Value, existing.DomainName, existing.KeyAlgorithm?.Value, existing.Serial, existing.NotAfter,
+                existing.InUseBy?.Count ?? 0, existing.InUseBy?.Count > 0 ? string.Join(", ", existing.InUseBy) : "none");
         }
 
         /// <summary>

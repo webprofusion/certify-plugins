@@ -12,6 +12,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Certify.Models.Config;
+using Certify.Models.Providers;
 using Certify.Providers.DeploymentTasks;
 
 namespace Certify.Providers.Deployment.Core.Shared
@@ -140,14 +141,22 @@ namespace Certify.Providers.Deployment.Core.Shared
         /// </summary>
         public sealed class Api : IDisposable
         {
-            private readonly HttpClient _http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+            private readonly HttpClient _http;
             private readonly ServiceAccountKey _key;
             private readonly IReadOnlyList<string> _permissions;
+            private readonly ILog _log;
+            private readonly string _logPrefix;
 
-            public Api(ServiceAccountKey key, IReadOnlyList<string> permissions)
+            /// <summary>
+            /// With a log, sign in and each request are logged at debug level, prefixed with the log prefix
+            /// </summary>
+            public Api(ServiceAccountKey key, IReadOnlyList<string> permissions, ILog log = null, string logPrefix = null)
             {
                 _key = key;
                 _permissions = permissions;
+                _log = log;
+                _logPrefix = logPrefix;
+                _http = new HttpClient(new DebugLog.HttpHandler(log, logPrefix, new HttpClientHandler())) { Timeout = TimeSpan.FromSeconds(60) };
                 _http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             }
 
@@ -156,6 +165,9 @@ namespace Certify.Providers.Deployment.Core.Shared
             /// </summary>
             public async Task<string> SignIn(CancellationToken cancellationToken)
             {
+                _log?.Debug("{Prefix}: signing in as service account {ClientEmail:l} (key ID {KeyId:l}, key project {ProjectId:l}) at {TokenUri:l}",
+                    _logPrefix, _key.ClientEmail, _key.PrivateKeyId ?? "(none)", _key.ProjectId ?? "(none)", _key.TokenUri);
+
                 using var content = new FormUrlEncodedContent(new Dictionary<string, string>
                 {
                     ["grant_type"] = "urn:ietf:params:oauth:grant-type:jwt-bearer",
@@ -169,6 +181,7 @@ namespace Certify.Providers.Deployment.Core.Shared
                 if (response.IsSuccessStatusCode && token != null)
                 {
                     _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                    _log?.Debug("{Prefix}: signed in, access token expires in {ExpiresIn}s", _logPrefix, (int?)json?["expires_in"]);
                     return null;
                 }
 

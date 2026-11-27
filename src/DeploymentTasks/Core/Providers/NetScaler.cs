@@ -26,6 +26,7 @@ namespace Certify.Providers.DeploymentTasks
         public DeploymentProviderDefinition GetDefinition(DeploymentProviderDefinition currentDefinition = null) => (currentDefinition ?? Definition);
 
         private const string SslFolder = "/nsconfig/ssl";
+        private const string LogPrefix = "NetScaler";
 
         // NetScaler entity names: start with a letter, number or underscore, then letters, numbers and _ # . space : @ = -
         private static readonly Regex ValidCertKeyName = new Regex("^[A-Za-z0-9_][A-Za-z0-9_#. :@=-]{0,62}$", RegexOptions.Compiled);
@@ -115,6 +116,10 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             var cert = certificate.Result;
+            log?.Debug("{Prefix}: {Mode:l} to {Address:l}, certificate-key pair '{CertKeyName:l}', save config: {SaveConfig}, allow untrusted device certificate: {AllowInvalidTls}",
+                LogPrefix, apply ? "deploying" : "previewing", settings.Address, settings.CertKeyName, settings.SaveConfig, settings.AllowInvalidTls);
+            NetworkDevice.LogCertificate(log, LogPrefix, cert);
+
             if (cert == null && apply)
             {
                 results.Add(new ActionResult("No certificate to deploy.", false));
@@ -122,7 +127,8 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             var (username, password) = GetCredentials(execParams).Value;
-            using var client = new NitroClient(settings.Address, username, password, settings.AllowInvalidTls);
+            using var client = new NitroClient(settings.Address, username, password, settings.AllowInvalidTls, log);
+            log?.Debug("{Prefix}: authenticating as '{Username:l}'", LogPrefix, username);
 
             try
             {
@@ -134,6 +140,11 @@ namespace Certify.Providers.DeploymentTasks
                     .Select(i => (Name: $"certify-ca-{i.Thumbprint[..16]}", i.Subject, i.Pem))
                     .ToList();
                 var missingIntermediates = chain.Where(i => !certKeys.ContainsKey(i.Name)).ToList();
+
+                log?.Debug("{Prefix}: found {Count} certificate-key pairs; '{CertKeyName:l}' {Existing:l}", LogPrefix, certKeys.Count, settings.CertKeyName,
+                    existing != null ? $"exists (cert {existing.CertFile ?? "none"}, key {existing.KeyFile ?? "none"}, linked to {existing.LinkedTo ?? "nothing"}), so will be updated" : "does not exist, so will be added");
+                log?.Debug("{Prefix}: intermediate pairs: {Chain:l}", LogPrefix,
+                    chain.Count == 0 ? "none" : string.Join(", ", chain.Select(i => $"'{i.Name}' for '{i.Subject}' ({(certKeys.ContainsKey(i.Name) ? "exists" : "missing")})")));
 
                 if (!apply)
                 {
@@ -170,6 +181,10 @@ namespace Certify.Providers.DeploymentTasks
                         ? await client.Post("sslcertkey", null, new JsonObject { ["certkey"] = intermediate.Name, ["cert"] = file, ["inform"] = "PEM" }, cancellationToken)
                         : upload;
 
+                    log?.Debug("{Prefix}: intermediate '{Name:l}': upload {Upload:l}, add {Add:l}", LogPrefix, intermediate.Name,
+                        upload.IsSuccess ? "succeeded" : upload.AlreadyExists ? "file already exists" : "failed: " + upload.Message,
+                        ReferenceEquals(add, upload) ? "skipped" : add.IsSuccess ? "succeeded" : add.AlreadyExists ? "pair already exists" : "failed: " + add.Message);
+
                     if (add.IsSuccess || add.AlreadyExists)
                     {
                         certKeys[intermediate.Name] = new CertKey(intermediate.Name, file, null, null);
@@ -192,11 +207,13 @@ namespace Certify.Providers.DeploymentTasks
 
                 foreach (var (file, content) in new[] { (certFile, cert.CertPem), (keyFile, cert.KeyPem) })
                 {
+                    log?.Debug("{Prefix}: uploading {File:l} to {Folder:l}", LogPrefix, file, SslFolder);
                     var upload = await client.UploadFile(file, content, cancellationToken);
                     if (!upload.IsSuccess)
                     {
+                        log?.Debug("{Prefix}: upload of {File:l} failed: {Error:l}", LogPrefix, file, upload.Message);
                         results.Add(new ActionResult($"NetScaler: failed to upload {file} to {SslFolder}: {upload.Message}", false));
-                        await DeleteFiles(client, uploaded, cancellationToken);
+                        await DeleteFiles(client, uploaded, log, cancellationToken);
                         return results;
                     }
 
@@ -213,10 +230,12 @@ namespace Certify.Providers.DeploymentTasks
                 }
 
                 var update = await client.Post("sslcertkey", existing != null ? "update" : null, certKey, cancellationToken);
+                log?.Debug("{Prefix}: {Action:l} of '{CertKeyName:l}' with {CertFile:l} and {KeyFile:l} {Outcome:l}", LogPrefix, existing != null ? "update" : "add", settings.CertKeyName, certFile, keyFile,
+                    update.IsSuccess ? "succeeded" : "failed: " + update.Message);
                 if (!update.IsSuccess)
                 {
                     results.Add(new ActionResult($"NetScaler: failed to {(existing != null ? "update" : "add")} certificate-key pair '{settings.CertKeyName}': {update.Message}", false));
-                    await DeleteFiles(client, uploaded, cancellationToken);
+                    await DeleteFiles(client, uploaded, log, cancellationToken);
                     return results;
                 }
 
@@ -228,21 +247,25 @@ namespace Certify.Providers.DeploymentTasks
                 {
                     if (!certKeys.ContainsKey(to) || (from != settings.CertKeyName && !certKeys.ContainsKey(from)))
                     {
+                        log?.Debug("{Prefix}: not linking '{From:l}' to '{To:l}', as one of them could not be added", LogPrefix, from, to);
                         continue;
                     }
 
                     var current = certKeys.GetValueOrDefault(from)?.LinkedTo;
                     if (current == to)
                     {
+                        log?.Debug("{Prefix}: '{From:l}' is already linked to '{To:l}'", LogPrefix, from, to);
                         continue;
                     }
 
                     if (!string.IsNullOrEmpty(current))
                     {
-                        await client.Post("sslcertkey", "unlink", new JsonObject { ["certkey"] = from }, cancellationToken);
+                        var unlink = await client.Post("sslcertkey", "unlink", new JsonObject { ["certkey"] = from }, cancellationToken);
+                        log?.Debug("{Prefix}: unlinking '{From:l}' from '{Current:l}' {Outcome:l}", LogPrefix, from, current, unlink.IsSuccess ? "succeeded" : "failed: " + unlink.Message);
                     }
 
                     var link = await client.Post("sslcertkey", "link", new JsonObject { ["certkey"] = from, ["linkcertkeyname"] = to }, cancellationToken);
+                    log?.Debug("{Prefix}: linking '{From:l}' to '{To:l}' {Outcome:l}", LogPrefix, from, to, link.IsSuccess ? "succeeded" : "failed: " + link.Message);
                     if (!link.IsSuccess)
                     {
                         linkFailed = true;
@@ -253,6 +276,7 @@ namespace Certify.Providers.DeploymentTasks
                 if (settings.SaveConfig)
                 {
                     var save = await client.Post("nsconfig", "save", new JsonObject(), cancellationToken);
+                    log?.Debug("{Prefix}: saving the configuration {Outcome:l}", LogPrefix, save.IsSuccess ? "succeeded" : "failed: " + save.Message);
                     if (!save.IsSuccess)
                     {
                         // the saved configuration still refers to the previous files, so they are kept
@@ -267,6 +291,7 @@ namespace Certify.Providers.DeploymentTasks
                     var previousFiles = new[] { existing.CertFile, existing.KeyFile }
                         .Where(f => f != null && f != certFile && f != keyFile && IsUploadedFile(fileBase, f))
                         .ToList();
+                    log?.Debug("{Prefix}: previous files uploaded by this task: {Files:l}", LogPrefix, previousFiles.Count == 0 ? "none" : string.Join(", ", previousFiles));
 
                     if (!settings.SaveConfig && previousFiles.Any())
                     {
@@ -281,6 +306,7 @@ namespace Certify.Providers.DeploymentTasks
                     foreach (var file in previousFiles)
                     {
                         var delete = await client.DeleteFile(file, cancellationToken);
+                        log?.Debug("{Prefix}: removing previous file {File:l} {Outcome:l}", LogPrefix, file, delete.IsSuccess ? "succeeded" : "failed: " + delete.Message);
                         if (!delete.IsSuccess)
                         {
                             results.Add(new ActionResult($"NetScaler: could not remove previous file {SslFolder}/{file}: {delete.Message}", true) { IsWarning = true });
@@ -297,26 +323,30 @@ namespace Certify.Providers.DeploymentTasks
             }
             catch (NitroApiException exp)
             {
+                log?.Debug("{Prefix}: {Error:l}", LogPrefix, exp.Message);
                 results.Add(new ActionResult($"NetScaler: {exp.Message}", false));
                 return results;
             }
             catch (HttpRequestException exp)
             {
+                log?.Debug("{Prefix}: could not connect to {Address:l}: {Error:l}", LogPrefix, settings.Address, DebugLog.Describe(exp));
                 results.Add(new ActionResult($"NetScaler: could not connect to {settings.Address}: {exp.Message}" + NetworkDevice.ConnectionFailureHint(settings.AllowInvalidTls, "Allow Untrusted NetScaler Certificate"), false));
                 return results;
             }
             catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                log?.Debug("{Prefix}: request to {Address:l} timed out", LogPrefix, settings.Address);
                 results.Add(new ActionResult($"NetScaler: request to {settings.Address} timed out.", false));
                 return results;
             }
         }
 
-        private static async Task DeleteFiles(NitroClient client, IEnumerable<string> files, CancellationToken cancellationToken)
+        private static async Task DeleteFiles(NitroClient client, IEnumerable<string> files, Certify.Models.Providers.ILog log, CancellationToken cancellationToken)
         {
             foreach (var file in files)
             {
-                await client.DeleteFile(file, cancellationToken);
+                var delete = await client.DeleteFile(file, cancellationToken);
+                log?.Debug("{Prefix}: removing uploaded file {File:l} {Outcome:l}", LogPrefix, file, delete.IsSuccess ? "succeeded" : "failed: " + delete.Message);
             }
         }
 
@@ -377,9 +407,9 @@ namespace Certify.Providers.DeploymentTasks
         {
             private readonly HttpClient _http;
 
-            public NitroClient(Uri address, string username, string password, bool allowInvalidTls)
+            public NitroClient(Uri address, string username, string password, bool allowInvalidTls, Certify.Models.Providers.ILog log)
             {
-                _http = NetworkDevice.CreateHttpClient(new Uri(address.GetLeftPart(UriPartial.Authority) + "/nitro/v1/config/"), allowInvalidTls);
+                _http = NetworkDevice.CreateHttpClient(new Uri(address.GetLeftPart(UriPartial.Authority) + "/nitro/v1/config/"), allowInvalidTls, log: log, logPrefix: LogPrefix);
                 _http.DefaultRequestHeaders.TryAddWithoutValidation("X-NITRO-USER", username);
                 _http.DefaultRequestHeaders.TryAddWithoutValidation("X-NITRO-PASS", password);
             }

@@ -31,6 +31,7 @@ namespace Certify.Providers.DeploymentTasks
         public const string ManagedCertificateLabel = "certify-managed-certificate-id";
 
         private const string DefaultEndpoint = "https://certificatemanager.googleapis.com";
+        private const string LogPrefix = "Google Certificate Manager";
 
         private static readonly Regex ValidCertificateId = new Regex("^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$", RegexOptions.Compiled);
         private static readonly Regex ValidLocation = new Regex("^(global|[a-z]+-[a-z]+[0-9]+)$", RegexOptions.Compiled);
@@ -145,6 +146,11 @@ namespace Certify.Providers.DeploymentTasks
             }
 
             var cert = certificate.Result;
+            log?.Debug("{Prefix}: {Mode:l} to certificate {Name:l}{ProjectSource:l}, endpoint {Endpoint:l}, managed certificate {ManagedCertificateId:l}",
+                LogPrefix, apply ? "deploying" : "previewing", name, execParams.Settings.Parameters.Any(p => p.Key == "project_id" && !string.IsNullOrWhiteSpace(p.Value)) ? "" : " (project from the service account key)",
+                settings.Endpoint, managedCert.Id);
+            NetworkDevice.LogCertificate(log, LogPrefix, cert);
+
             if (cert == null && apply)
             {
                 results.Add(new ActionResult("No certificate to deploy.", false));
@@ -155,7 +161,7 @@ namespace Certify.Providers.DeploymentTasks
 
             try
             {
-                using var api = new GoogleCloud.Api(key, Permissions);
+                using var api = new GoogleCloud.Api(key, Permissions, log, LogPrefix);
                 var signInProblem = await api.SignIn(cancellationToken);
                 if (signInProblem != null)
                 {
@@ -171,8 +177,18 @@ namespace Certify.Providers.DeploymentTasks
                 }
 
                 var existing = found.IsSuccess ? found.Body : null;
-                if (existing != null)
+                if (existing == null)
                 {
+                    log?.Debug("{Prefix}: certificate {Name:l} not found", LogPrefix, name);
+                }
+                else
+                {
+                    log?.Debug("{Prefix}: found {Type:l} certificate {Name:l}: names {SanDnsNames:l}, expires {ExpireTime:l}, scope {Scope:l}, serial {Serial:l}, {Label:l} label {Owner:l}",
+                        LogPrefix, existing["managed"] != null ? "Google-managed" : "self-managed", name,
+                        (existing["sanDnsnames"] as JsonArray)?.Count > 0 ? string.Join(", ", existing["sanDnsnames"].AsArray().Select(n => (string)n)) : "none",
+                        (string)existing["expireTime"] ?? "(unknown)", (string)existing["scope"] ?? "DEFAULT", SerialOf((string)existing["pemCertificate"]) ?? "(unknown)",
+                        ManagedCertificateLabel, (string)existing["labels"]?[ManagedCertificateLabel] ?? "(none)");
+
                     if (existing["managed"] != null)
                     {
                         results.Add(new ActionResult($"Google Certificate Manager: certificate {name} is a Google-managed certificate, so it can't be replaced with a certificate from Certify. Use the ID of a self-managed certificate, or a new ID.", false));
@@ -188,6 +204,9 @@ namespace Certify.Providers.DeploymentTasks
                 }
 
                 var upToDate = existing != null && leaf != null && SerialOf((string)existing["pemCertificate"]) == leaf.SerialNumber;
+                log?.Debug("{Prefix}: {Decision:l}", LogPrefix, existing == null ? "will create the certificate"
+                    : upToDate ? $"certificate already has serial number {leaf.SerialNumber}, nothing to change"
+                    : "will update the certificate");
 
                 if (!apply)
                 {
@@ -235,9 +254,15 @@ namespace Certify.Providers.DeploymentTasks
                     started = await api.Send(HttpMethod.Patch, $"{settings.Endpoint}/v1/{name}?updateMask=selfManaged", new JsonObject { ["selfManaged"] = selfManaged }, cancellationToken);
                 }
 
-                var problem = started.IsSuccess ? await WaitForOperation(api, settings.Endpoint, started.Body, cancellationToken) : started.Error;
+                if (started.IsSuccess)
+                {
+                    log?.Debug("{Prefix}: started operation {Operation:l}", LogPrefix, (string)started.Body?["name"]);
+                }
+
+                var problem = started.IsSuccess ? await WaitForOperation(api, settings.Endpoint, started.Body, log, cancellationToken) : started.Error;
                 if (problem != null)
                 {
+                    log?.Debug("{Prefix}: {Action:l} failed: {Problem:l}", LogPrefix, existing == null ? "create" : "update", problem);
                     results.Add(new ActionResult($"Google Certificate Manager: could not {(existing == null ? "create" : "update")} certificate {name}: {problem}", false));
                     return results;
                 }
@@ -250,11 +275,13 @@ namespace Certify.Providers.DeploymentTasks
             }
             catch (HttpRequestException exp)
             {
+                log?.Debug("{Prefix}: could not connect to Google Cloud: {Error:l}", LogPrefix, DebugLog.Describe(exp));
                 results.Add(new ActionResult($"Google Certificate Manager: could not connect to Google Cloud: {exp.Message}", false));
                 return results;
             }
             catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                log?.Debug("{Prefix}: request to Google Cloud timed out", LogPrefix);
                 results.Add(new ActionResult("Google Certificate Manager: request to Google Cloud timed out.", false));
                 return results;
             }
@@ -263,7 +290,7 @@ namespace Certify.Providers.DeploymentTasks
         /// <summary>
         /// Wait for a long-running operation to finish. Result is null if it succeeded, otherwise why not.
         /// </summary>
-        private static async Task<string> WaitForOperation(GoogleCloud.Api api, string endpoint, JsonNode operation, CancellationToken cancellationToken)
+        private static async Task<string> WaitForOperation(GoogleCloud.Api api, string endpoint, JsonNode operation, ILog log, CancellationToken cancellationToken)
         {
             var deadline = DateTime.UtcNow + OperationTimeout;
 
@@ -271,6 +298,7 @@ namespace Certify.Providers.DeploymentTasks
             {
                 if (DateTime.UtcNow > deadline)
                 {
+                    log?.Debug("{Prefix}: operation {Operation:l} still not done after {Minutes} minutes, giving up", LogPrefix, (string)operation?["name"], OperationTimeout.TotalMinutes);
                     return $"Google Cloud is still working on it after {OperationTimeout.TotalMinutes} minutes (operation {operation?["name"]}). Check the certificate in the Google Cloud console.";
                 }
 
@@ -279,13 +307,17 @@ namespace Certify.Providers.DeploymentTasks
                 var polled = await api.Send(HttpMethod.Get, $"{endpoint}/v1/{operation?["name"]}", null, cancellationToken);
                 if (!polled.IsSuccess)
                 {
+                    log?.Debug("{Prefix}: checking operation {Operation:l} failed: {Error:l}", LogPrefix, (string)operation?["name"], polled.Error);
                     return polled.Error;
                 }
 
                 operation = polled.Body;
+                log?.Debug("{Prefix}: operation {Operation:l} done: {Done}", LogPrefix, (string)operation?["name"], (bool?)operation?["done"] == true);
             }
 
             var error = operation["error"];
+            log?.Debug("{Prefix}: operation {Operation:l} finished: {Outcome:l}", LogPrefix, (string)operation["name"],
+                error == null ? "succeeded" : $"failed with code {(int?)error["code"]}: {(string)error["message"]}");
             return error == null ? null : $"{((string)error["message"])?.TrimEnd('.')}.";
         }
 

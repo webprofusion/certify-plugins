@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
+using Certify.Models.Providers;
 
 namespace Certify.Providers.Deployment.Core.Shared
 {
@@ -51,9 +52,9 @@ namespace Certify.Providers.Deployment.Core.Shared
 
         /// <summary>
         /// Whether to accept a server's TLS certificate. With CA certificates, only a chain to one of them is trusted (as kubectl does),
-        /// otherwise the system's trusted roots are used. The name must match either way.
+        /// otherwise the system's trusted roots are used. The name must match either way. A rejected certificate is logged at debug level.
         /// </summary>
-        public static bool IsServerCertificateTrusted(X509Certificate2 certificate, X509Chain chain, SslPolicyErrors errors, X509Certificate2Collection caCertificates, bool allowInvalidTls)
+        public static bool IsServerCertificateTrusted(X509Certificate2 certificate, X509Chain chain, SslPolicyErrors errors, X509Certificate2Collection caCertificates, bool allowInvalidTls, ILog log = null, string logPrefix = null)
         {
             if (allowInvalidTls)
             {
@@ -62,11 +63,18 @@ namespace Certify.Providers.Deployment.Core.Shared
 
             if (caCertificates == null)
             {
-                return errors == SslPolicyErrors.None;
+                if (errors != SslPolicyErrors.None)
+                {
+                    DebugLog.TlsRejected(log, logPrefix, certificate, chain, errors, "checked against the system's trusted roots");
+                    return false;
+                }
+
+                return true;
             }
 
             if ((errors & ~SslPolicyErrors.RemoteCertificateChainErrors) != SslPolicyErrors.None)
             {
+                DebugLog.TlsRejected(log, logPrefix, certificate, chain, errors);
                 return false;
             }
 
@@ -79,7 +87,14 @@ namespace Certify.Providers.Deployment.Core.Shared
                 custom.ChainPolicy.ExtraStore.Add(element.Certificate);
             }
 
-            return custom.Build(certificate);
+            if (custom.Build(certificate))
+            {
+                return true;
+            }
+
+            DebugLog.TlsRejected(log, logPrefix, certificate, custom, errors,
+                $"no chain to the credential's CA certificates: {string.Join(", ", caCertificates.Cast<X509Certificate2>().Select(c => $"'{c.Subject}' ({c.Thumbprint})"))}");
+            return false;
         }
     }
 }

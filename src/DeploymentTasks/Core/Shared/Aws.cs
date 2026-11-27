@@ -8,6 +8,7 @@ using Amazon;
 using Amazon.Runtime;
 using Amazon.SecurityToken;
 using Certify.Models.Config;
+using Certify.Models.Providers;
 using Certify.Providers.DeploymentTasks;
 using AssumeRoleRequest = Amazon.SecurityToken.Model.AssumeRoleRequest;
 
@@ -98,16 +99,21 @@ namespace Certify.Providers.Deployment.Core.Shared
         /// <summary>
         /// AWS credentials for the access key, or for the IAM role it assumes
         /// </summary>
-        public static async Task<AWSCredentials> SignIn(AccessKey accessKey, string region, CancellationToken cancellationToken)
+        public static async Task<AWSCredentials> SignIn(AccessKey accessKey, string region, CancellationToken cancellationToken, ILog log = null, string logPrefix = null)
         {
             AWSCredentials credentials = new BasicAWSCredentials(accessKey.AccessKeyId, accessKey.SecretKey);
+
+            log?.Debug("{Prefix}: using access key ID {AccessKeyId:l} in region {Region:l}", logPrefix, MaskAccessKeyId(accessKey.AccessKeyId), region);
 
             if (!accessKey.AssumeRole)
             {
                 return credentials;
             }
 
+            log?.Debug("{Prefix}: assuming IAM role {RoleArn:l} as session '{SessionName:l}'{ExternalId:l}", logPrefix, accessKey.RoleArn, accessKey.SessionName, accessKey.ExternalId != null ? ", with an external ID" : "");
+
             using var sts = new AmazonSecurityTokenServiceClient(credentials, new AmazonSecurityTokenServiceConfig { RegionEndpoint = RegionEndpoint.GetBySystemName(region) });
+            LogRequests(sts, log, logPrefix);
 
             var role = await sts.AssumeRoleAsync(new AssumeRoleRequest
             {
@@ -116,6 +122,8 @@ namespace Certify.Providers.Deployment.Core.Shared
                 DurationSeconds = 900,
                 ExternalId = accessKey.ExternalId
             }, cancellationToken);
+
+            log?.Debug("{Prefix}: assumed role as {AssumedRoleArn:l}, until {Expiration:u}", logPrefix, role.AssumedRoleUser?.Arn, role.Credentials.Expiration);
 
             return new SessionAWSCredentials(role.Credentials.AccessKeyId, role.Credentials.SecretAccessKey, role.Credentials.SessionToken);
         }
@@ -136,6 +144,60 @@ namespace Certify.Providers.Deployment.Core.Shared
                 _ => $"{exp.ErrorCode}: {message}."
             };
         }
+
+        /// <summary>
+        /// Log each request a service client makes at debug level: the operation, status and AWS request ID, or the error. Request contents
+        /// (which may include a private key) are not logged.
+        /// </summary>
+        public static T LogRequests<T>(T client, ILog log, string logPrefix) where T : AmazonServiceClient
+        {
+            if (log == null)
+            {
+                return client;
+            }
+
+            client.AfterResponseEvent += (_, e) =>
+            {
+                if (e is WebServiceResponseEventArgs args)
+                {
+                    log.Debug("{Prefix}: {Service:l} {Operation:l} returned {Status} (request ID {RequestId:l})", logPrefix, args.ServiceName, OperationName(args.Request),
+                        (int?)args.Response?.HttpStatusCode, args.Response?.ResponseMetadata?.RequestId);
+                }
+            };
+
+            client.ExceptionEvent += (_, e) =>
+            {
+                if (e is WebServiceExceptionEventArgs args)
+                {
+                    log.Debug("{Prefix}: {Service:l} {Operation:l} at {Endpoint:l} failed: {Error:l}", logPrefix, args.ServiceName, OperationName(args.Request), args.Endpoint, DescribeException(args.Exception));
+                }
+            };
+
+            return client;
+        }
+
+        /// <summary>
+        /// Log the details of a failed AWS request which the error message leaves out (error type, status and AWS request ID)
+        /// </summary>
+        public static void LogError(ILog log, string logPrefix, Exception exp)
+            => log?.Debug("{Prefix}: AWS request failed: {Error:l}", logPrefix, DescribeException(exp));
+
+        private static string DescribeException(Exception exp)
+            => exp is AmazonServiceException service
+                ? $"{service.ErrorCode} ({service.ErrorType}, HTTP {(int)service.StatusCode}, request ID {service.RequestId}): {DebugLog.Describe(exp)}"
+                : DebugLog.Describe(exp);
+
+        private static string OperationName(AmazonWebServiceRequest request)
+        {
+            var name = request?.GetType().Name;
+            return name?.EndsWith("Request") == true ? name[..^"Request".Length] : name;
+        }
+
+        /// <summary>
+        /// The access key ID with its middle masked, enough to tell which key is used
+        /// </summary>
+        private static string MaskAccessKeyId(string accessKeyId)
+            => accessKeyId.Length > 8 ? $"{accessKeyId[..4]}...{accessKeyId[^4..]}" : "***";
 
         private static string JoinList(List<string> items)
             => items.Count <= 1 ? string.Concat(items) : $"{string.Join(", ", items.Take(items.Count - 1))} and {items.Last()}";
