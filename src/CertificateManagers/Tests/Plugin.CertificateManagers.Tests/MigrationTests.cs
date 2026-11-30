@@ -3,12 +3,15 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Certify.Models;
 using Certify.Models.Config;
 using Certify.Models.Config.Migration;
+using Certify.Plugin.CertificateManagers.Providers.SimpleAcme;
 using Certify.Plugin.CertificateManagers.Providers.WinAcme;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -408,6 +411,364 @@ namespace Tests.Plugin.CertificateManagers
             Assert.IsTrue((await manager.RemoveSourceItem(ItemId, manifest)).IsSuccess);
             Assert.IsFalse(manifest.FilesToDelete.Any(File.Exists));
             Assert.IsTrue(File.Exists(Path.Combine(_server, "other.renewal.json")) && File.Exists(Path.Combine(cache, "other-main-abc.pfx")), "Other renewals are untouched");
+        }
+
+        [TestMethod]
+        public async Task SimpleAcmeHetznerCloudAndLifecycleMigrate()
+        {
+            var token = "hc-token-789";
+            WriteRenewal("hc", $$"""{ "ApiToken": "{{Protect(token)}}", "UseHetznerCloud": true, "Plugin": "7176cc8f-ba08-4b07-aa39-2f5d012c1d5a" }""");
+
+            var manager = new SimpleAcme();
+            manager.Init(NullLogger.Instance, new CertificateManagerPreference { ConfigPath = _root, LogPath = _root });
+            var itemId = (await manager.GetManagedCertificates()).Single().Id!;
+            Assert.AreEqual("ext-simple-acme-hc", itemId);
+
+            var context = Context();
+            context.ChallengeProviders.Add(new ChallengeProviderDefinition
+            {
+                Id = "DNS01.API.PoshACME.HetznerCloud",
+                Title = "Hetzner Cloud DNS",
+                ProviderParameters = [new ProviderParameter { Key = "HCToken", Name = "API Token", IsCredential = true }]
+            });
+
+            var plan = await manager.PrepareMigrationPlan(itemId, context, null);
+            Assert.IsNotNull(plan);
+            Assert.IsTrue(plan.CanImport, string.Join("; ", plan.Findings.Where(f => f.IsUnresolved).Select(f => f.Description)));
+            Assert.AreEqual("simple-acme", plan.SourceProviderId);
+            Assert.IsFalse(JsonSerializer.Serialize(plan).Contains(token));
+
+            var challenge = plan.ProposedItem!.RequestConfig.Challenges.Single();
+            Assert.AreEqual("DNS01.API.PoshACME.HetznerCloud", challenge.ChallengeProvider);
+            var draft = plan.Credentials.Single(c => c.Key == challenge.ChallengeCredentialKey);
+            Assert.AreEqual(token, (await manager.ResolveCredentialValues(itemId, draft))["HCToken"]);
+
+            Assert.IsTrue((await manager.DisableSourceItem(itemId)).IsSuccess);
+            Assert.IsFalse((await manager.GetManagedCertificates()).Any());
+            Assert.IsTrue((await manager.RestoreSourceItem(itemId)).IsSuccess);
+            Assert.AreEqual(itemId, (await manager.GetManagedCertificates()).Single().Id);
+            Assert.IsTrue((await manager.DisableSourceItem(itemId)).IsSuccess);
+
+            var manifest = await manager.PlanSourceRemoval(itemId);
+            Assert.IsNull(manifest.BlockedReason);
+            Assert.IsTrue((await manager.RemoveSourceItem(itemId, manifest)).IsSuccess);
+            Assert.IsFalse(File.Exists(Path.Combine(_server, "hc.renewal.json" + DisabledSuffix)));
+        }
+
+        [TestMethod]
+        public async Task IisTargetCertificateStoreAndIisInstallationMigrate()
+        {
+            var webroot = Path.Combine(_root, "wwwroot");
+            File.WriteAllText(Path.Combine(_server, "iis.renewal.json"), $$"""
+            {
+              "Id": "iis",
+              "LastFriendlyName": "[IIS] Main Site",
+              "TargetPluginOptions": { "CommonName": "site.example.com", "IncludeSiteIds": [ 4 ], "Plugin": "54deb3ee-b5df-4381-8485-fe386054055b" },
+              "ValidationPluginOptions": { "Path": {{JsonSerializer.Serialize(webroot)}}, "CopyWebConfig": true, "Plugin": "1c77b3a4-5310-4c46-92c6-00d866e84d6b" },
+              "CsrPluginOptions": { "Plugin": "b9060d4b-c2d3-49ac-b37f-962e7c3cbe9d" },
+              "StorePluginOptions": [ { "StoreName": "WebHosting", "AclRead": [ "IIS_IUSRS" ], "AclFullControl": [ "NT AUTHORITY\\NETWORK SERVICE" ], "Plugin": "e30adc8e-d756-4e16-a6f2-450f784b1a97" } ],
+              "InstallationPluginOptions": [ { "SiteId": 4, "NewBindingIp": "10.0.0.5", "NewBindingPort": 8443, "Plugin": "ea6a5be3-f8de-4d27-a6bd-750b619b2ee2" } ],
+              "History": [ { "Date": "2025-06-01T00:00:00Z", "Success": true, "OrderResults": [ { "Name": "main", "Success": true, "ExpireDate": "2025-08-30T00:00:00Z", "Thumbprint": "AAAA" } ] } ]
+            }
+            """);
+
+            var context = Context();
+            context.DeploymentProviders.Add(new DeploymentProviderDefinition { Id = "Certify.Providers.DeploymentTasks.SetCertificateKeyPermissions", Title = "Set Key Permissions" });
+
+            var plan = await (await GetManager()).PrepareMigrationPlan("ext-win-acme-iis", context, null);
+
+            Assert.IsNotNull(plan);
+            Assert.IsTrue(plan.CanImport, string.Join("; ", plan.Findings.Where(f => f.IsUnresolved).Select(f => f.Description)));
+
+            var item = plan.ProposedItem!;
+            Assert.AreEqual("4", item.ServerSiteId);
+            Assert.AreEqual(DeploymentOption.SingleSite, item.RequestConfig.DeploymentSiteOption);
+            Assert.IsTrue(item.RequestConfig.PerformAutomatedCertBinding);
+            Assert.AreEqual("10.0.0.5", item.RequestConfig.BindingIPAddress);
+            Assert.AreEqual("8443", item.RequestConfig.BindingPort);
+
+            var challenge = item.RequestConfig.Challenges.Single();
+            Assert.AreEqual(SupportedChallengeTypes.CHALLENGE_TYPE_HTTP, challenge.ChallengeType);
+            Assert.AreEqual(webroot, challenge.ChallengeRootPath);
+
+            var aclTasks = item.PostRequestTasks!.Where(t => t.TaskTypeId == "Certify.Providers.DeploymentTasks.SetCertificateKeyPermissions").ToList();
+            Assert.AreEqual(2, aclTasks.Count);
+            Assert.IsTrue(aclTasks.All(t => t.ChallengeProvider == StandardAuthTypes.STANDARD_AUTH_LOCAL));
+
+            Assert.IsTrue(plan.Findings.Any(f => f.Key == "identifiers-fixed" && f.Level == ExternalMigrationFindingLevel.Assumption));
+            Assert.IsTrue(plan.Findings.Any(f => f.Key == "store-0" && f.Level == ExternalMigrationFindingLevel.Assumption && f.Description.Contains("WebHosting")));
+        }
+
+        [TestMethod]
+        public async Task PemPfxAndCentralSslStoresMapToExportAndCcsTasks()
+        {
+            var pemDir = Path.Combine(_root, "pem");
+            var pfxDir = Path.Combine(_root, "pfx");
+            var ccsDir = Path.Combine(_root, "ccs");
+
+            WriteRenewal("cf",
+                """{ "Plugin": "c7d5e050-9363-4ba1-b3a8-931b31c618b7" }""",
+                stores: $$"""
+                [
+                  { "Path": {{JsonSerializer.Serialize(pemDir)}}, "PemPassword": "{{Protect("pem-pass")}}", "Plugin": "e57c70e4-cd60-4ba6-80f6-a41703e21031" },
+                  { "Path": {{JsonSerializer.Serialize(pfxDir)}}, "PfxPassword": "{{Protect("pfx-pass")}}", "Plugin": "2a2c576f-7637-4ade-b8db-e8613b0bb33e" },
+                  { "Path": {{JsonSerializer.Serialize(ccsDir)}}, "PfxPasswordProtected": "{{Protect("ccs-pass")}}", "Plugin": "af1f77b6-4e7b-4f96-bba5-c2eeb4d0dd42" }
+                ]
+                """);
+
+            var context = Context();
+            context.HttpChallengeServerEnabled = true;
+            context.DeploymentProviders.Add(new DeploymentProviderDefinition { Id = "Certify.Providers.DeploymentTasks.CertificateExport", Title = "Export Certificate" });
+            context.DeploymentProviders.Add(new DeploymentProviderDefinition { Id = "Certify.Providers.DeploymentTasks.CCS", Title = "Deploy to CCS" });
+
+            var manager = await GetManager();
+            var plan = await manager.PrepareMigrationPlan(ItemId, context, null);
+
+            Assert.IsNotNull(plan);
+            Assert.IsTrue(plan.CanImport, string.Join("; ", plan.Findings.Where(f => f.IsUnresolved).Select(f => f.Description)));
+
+            var json = JsonSerializer.Serialize(plan);
+            Assert.IsFalse(json.Contains("pem-pass") || json.Contains("pfx-pass") || json.Contains("ccs-pass"), "Store passwords stay out of the preview");
+
+            var tasks = plan.ProposedItem!.PostRequestTasks!;
+            Assert.AreEqual(5, tasks.Count(t => t.TaskTypeId == "Certify.Providers.DeploymentTasks.CertificateExport"), "4 PEM files + 1 PFX file");
+            Assert.AreEqual(1, tasks.Count(t => t.TaskTypeId == "Certify.Providers.DeploymentTasks.CCS"));
+            Assert.IsTrue(tasks.All(t => t.ChallengeProvider == StandardAuthTypes.STANDARD_AUTH_LOCAL));
+
+            var resolved = new List<string>();
+            foreach (var draft in plan.Credentials)
+            {
+                resolved.Add((await manager.ResolveCredentialValues(ItemId, draft))["password"]);
+            }
+
+            CollectionAssert.AreEquivalent(new[] { "pem-pass", "pfx-pass", "ccs-pass" }, resolved);
+        }
+
+        [TestMethod]
+        public async Task ValidationJsonOverridesRenewalValidationByPriorityAndPattern()
+        {
+            var webroot = Path.Combine(_root, "www");
+            File.WriteAllText(Path.Combine(_server, "validation.json"), $$"""
+            [
+              {
+                "Pattern": "www.*",
+                "Priority": 1,
+                "ValidationPluginOptions": { "Path": {{JsonSerializer.Serialize(webroot)}}, "Plugin": "1c77b3a4-5310-4c46-92c6-00d866e84d6b" }
+              }
+            ]
+            """);
+
+            WriteRenewal("cf", $$"""{ "ApiToken": "{{Protect("cf-token")}}", "Plugin": "73af2c2e-4cf1-4198-a4c8-1129003cfb75" }""");
+
+            var plan = await (await GetManager()).PrepareMigrationPlan(ItemId, Context(), null);
+
+            Assert.IsNotNull(plan);
+            Assert.IsTrue(plan.CanImport, string.Join("; ", plan.Findings.Where(f => f.IsUnresolved).Select(f => f.Description)));
+
+            var challenges = plan.ProposedItem!.RequestConfig.Challenges;
+            Assert.AreEqual(2, challenges.Count);
+
+            var http = challenges.Single(c => c.ChallengeType == SupportedChallengeTypes.CHALLENGE_TYPE_HTTP);
+            Assert.AreEqual("www.cf.example.com", http.DomainMatch);
+            Assert.AreEqual(webroot, http.ChallengeRootPath);
+
+            var dns = challenges.Single(c => c.ChallengeType == SupportedChallengeTypes.CHALLENGE_TYPE_DNS);
+            Assert.AreEqual("cf.example.com", dns.DomainMatch);
+            Assert.AreEqual(CloudflareProvider, dns.ChallengeProvider);
+        }
+
+        [TestMethod]
+        public async Task AcmeDnsRegistrationIsDiscoveredAndResolvedAsInlineSecret()
+        {
+            var regFolder = Path.Combine(_root, "acme-dns", "auth.acme-dns.io");
+            Directory.CreateDirectory(regFolder);
+            var regJson = """{"username":"u1","password":"acme-dns-secret","fulldomain":"sub.auth.acme-dns.io","subdomain":"sub"}""";
+            File.WriteAllText(Path.Combine(regFolder, "cf.example.com.json"), regJson);
+            File.WriteAllText(Path.Combine(regFolder, "www.cf.example.com.json"), regJson);
+
+            WriteRenewal("cf", """{ "BaseUri": "https://auth.acme-dns.io", "Plugin": "c13acc1b-7571-432b-9652-7a68a5f506c5" }""");
+
+            var context = Context();
+            context.ChallengeProviders.Add(new ChallengeProviderDefinition
+            {
+                Id = "DNS01.API.AcmeDns",
+                Title = "acme-dns",
+                ProviderParameters = [new ProviderParameter { Key = "api", IsCredential = false }, new ProviderParameter { Key = "credentials_json", IsCredential = false }]
+            });
+
+            var manager = await GetManager();
+            var plan = await manager.PrepareMigrationPlan(ItemId, context, null);
+
+            Assert.IsNotNull(plan);
+            Assert.IsTrue(plan.CanImport, string.Join("; ", plan.Findings.Where(f => f.IsUnresolved).Select(f => f.Description)));
+            Assert.IsFalse(JsonSerializer.Serialize(plan).Contains("acme-dns-secret"));
+
+            var challenge = plan.ProposedItem!.RequestConfig.Challenges.First();
+            var draftKey = challenge.Parameters!.Single(p => p.Key == "credentials_json").Value;
+            var draft = plan.Credentials.Single(c => c.Key == draftKey);
+            Assert.IsTrue(draft.IsInlineValue);
+            Assert.AreEqual(regJson, (await manager.ResolveCredentialValues(ItemId, draft))[ExternalMigrationCredentialDraft.InlineValueKey]);
+        }
+
+        [TestMethod]
+        public async Task SplitRenewalLinksRelatedItemsAndAdoptsOrderCertificate()
+        {
+            var cache = Path.Combine(_server, "Certificates");
+            Directory.CreateDirectory(cache);
+
+            string CreatePfx(string cn, string orderName, string password)
+            {
+                using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+                var req = new CertificateRequest($"CN={cn}", key, HashAlgorithmName.SHA256);
+                var san = new SubjectAlternativeNameBuilder();
+                san.AddDnsName(cn);
+                req.CertificateExtensions.Add(san.Build());
+                using var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(60));
+                File.WriteAllBytes(Path.Combine(cache, $"split-{orderName}-abc.pfx"), cert.Export(X509ContentType.Pfx, password));
+                File.WriteAllText(Path.Combine(cache, $"split-{orderName}-abcdef-csr.pem"), req.CreateSigningRequestPem());
+                return cert.Thumbprint;
+            }
+
+            var pfxPassword = "cache-password-123";
+            var thumbA = CreatePfx("a.example.com", "a.example.com", pfxPassword);
+            var thumbB = CreatePfx("b.example.com", "b.example.com", pfxPassword);
+
+            File.WriteAllText(Path.Combine(_server, "split.renewal.json"), $$"""
+            {
+              "Id": "split",
+              "LastFriendlyName": "[IIS] Split",
+              "PfxPasswordProtected": "{{Protect(pfxPassword)}}",
+              "TargetPluginOptions": { "CommonName": "a.example.com", "IncludeSiteIds": [ 1 ], "Plugin": "54deb3ee-b5df-4381-8485-fe386054055b" },
+              "OrderPluginOptions": { "Plugin": "874a86e4-29c7-4294-9ab6-6908866847a0" },
+              "ValidationPluginOptions": { "Plugin": "c7d5e050-9363-4ba1-b3a8-931b31c618b7" },
+              "CsrPluginOptions": { "Plugin": "b9060d4b-c2d3-49ac-b37f-962e7c3cbe9d" },
+              "StorePluginOptions": [],
+              "InstallationPluginOptions": [],
+              "History": [
+                { "Date": "2025-06-01T00:00:00Z", "Success": true, "OrderResults": [
+                  { "Name": "a.example.com", "Success": true, "ExpireDate": "2025-08-30T00:00:00Z", "Thumbprint": "{{thumbA}}" },
+                  { "Name": "b.example.com", "Success": true, "ExpireDate": "2025-08-30T00:00:00Z", "Thumbprint": "{{thumbB}}" }
+                ] }
+              ]
+            }
+            """);
+
+            var manager = await GetManager();
+            var items = await manager.GetManagedCertificates();
+            Assert.AreEqual(2, items.Count);
+
+            var itemA = items.Single(i => i.Name!.Contains("a.example.com"));
+            var itemB = items.Single(i => i.Name!.Contains("b.example.com"));
+
+            var planA = await manager.PrepareMigrationPlan(itemA.Id!, Context(), null);
+            Assert.IsNotNull(planA);
+            Assert.IsTrue(planA.CanImport, string.Join("; ", planA.Findings.Where(f => f.IsUnresolved).Select(f => f.Description)));
+            CollectionAssert.AreEqual(new[] { itemB.Id }, planA.RelatedSourceItemIds);
+            Assert.IsTrue(planA.CanAdoptCurrentCertificate);
+            Assert.AreEqual(thumbA, planA.CurrentCertificateThumbprint);
+
+            var certMaterial = await manager.GetCurrentCertificate(itemA.Id!);
+            Assert.IsNotNull(certMaterial?.PfxData);
+            Assert.AreEqual(thumbA, certMaterial.Thumbprint);
+            Assert.AreEqual(pfxPassword, certMaterial.PfxPassword);
+        }
+
+        [TestMethod]
+        public async Task MissingInstallScriptAndVaultScriptArgsBlockImport()
+        {
+            var missingScript = Path.Combine(_root, "does-not-exist.ps1");
+            WriteRenewal("cf",
+                """{ "Plugin": "e45d62b9-f9a8-441e-b95f-c5ee0dcd8040" }""",
+                installations: $$"""[ { "Script": {{JsonSerializer.Serialize(missingScript)}}, "ScriptParameters": "{CertThumbprint}", "Plugin": "3bb22c70-358d-4251-86bd-11858363d913" } ]""");
+
+            var context = Context();
+            context.DeploymentProviders.Add(new DeploymentProviderDefinition { Id = "Certify.Providers.DeploymentTasks.Powershell", Title = "Run PowerShell Script" });
+
+            var missingPlan = await (await GetManager()).PrepareMigrationPlan(ItemId, context, null);
+            Assert.IsTrue(missingPlan!.HasBlockers);
+            Assert.IsFalse(missingPlan.CanImport);
+            Assert.IsTrue(missingPlan.Findings.Any(f => f.Key == "install-0" && f.Level == ExternalMigrationFindingLevel.Blocker && f.Description.Contains("was not found")));
+
+            var existingScript = Path.Combine(_root, "exists.ps1");
+            File.WriteAllText(existingScript, "Write-Output ok");
+            WriteRenewal("cf",
+                """{ "Plugin": "e45d62b9-f9a8-441e-b95f-c5ee0dcd8040" }""",
+                installations: $$"""[ { "Script": {{JsonSerializer.Serialize(existingScript)}}, "ScriptParameters": "vault://json/secret", "Plugin": "3bb22c70-358d-4251-86bd-11858363d913" } ]""");
+
+            var vaultPlan = await (await GetManager()).PrepareMigrationPlan(ItemId, context, null);
+            Assert.IsTrue(vaultPlan!.HasBlockers);
+            Assert.IsFalse(vaultPlan.CanImport);
+            Assert.IsTrue(vaultPlan.Findings.Any(f => f.Level == ExternalMigrationFindingLevel.Blocker && f.Description.Contains("secret store")));
+        }
+
+        [TestMethod]
+        public async Task CacheFilesAreKeptWhenCacheFolderMatchesExportFolder()
+        {
+            var cache = Path.Combine(_server, "Certificates");
+            Directory.CreateDirectory(cache);
+            File.WriteAllText(Path.Combine(cache, "cf-main-abc.pfx"), "x");
+
+            WriteRenewal("cf",
+                """{ "Plugin": "e45d62b9-f9a8-441e-b95f-c5ee0dcd8040" }""",
+                stores: $$"""[ { "Path": {{JsonSerializer.Serialize(cache)}}, "Plugin": "2a2c576f-7637-4ade-b8db-e8613b0bb33e" } ]""");
+
+            var manager = await GetManager();
+            Assert.IsTrue((await manager.DisableSourceItem(ItemId)).IsSuccess);
+
+            var manifest = await manager.PlanSourceRemoval(ItemId);
+            CollectionAssert.AreEqual(new[] { Path.Combine(_server, "cf.renewal.json") + DisabledSuffix }, manifest.FilesToDelete);
+            Assert.IsTrue(manifest.Kept.Any(k => k.Contains("exported to the same folder")));
+        }
+
+        [TestMethod]
+        public async Task DisableIsRefusedWhileToolMutexIsHeld()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Inconclusive("The wacs.exe mutex guard runs on Windows.");
+            }
+
+            WriteRenewal("cf", """{ "Plugin": "e45d62b9-f9a8-441e-b95f-c5ee0dcd8040" }""");
+            var manager = await GetManager();
+
+            var acquired = new ManualResetEventSlim();
+            var release = new ManualResetEventSlim();
+            var createdNew = false;
+
+            // A named Mutex has OS thread affinity, so hold and release it on one dedicated thread
+            var holder = new Thread(() =>
+            {
+                using var mutex = new Mutex(true, "wacs.exe", out createdNew);
+                acquired.Set();
+
+                if (createdNew)
+                {
+                    release.Wait();
+                    mutex.ReleaseMutex();
+                }
+            });
+
+            holder.Start();
+            acquired.Wait();
+
+            try
+            {
+                if (!createdNew)
+                {
+                    Assert.Inconclusive("Another process already holds the wacs.exe mutex.");
+                }
+
+                var blocked = await manager.DisableSourceItem(ItemId);
+                Assert.IsFalse(blocked.IsSuccess);
+                StringAssert.Contains(blocked.Message, "is running");
+            }
+            finally
+            {
+                release.Set();
+                holder.Join();
+            }
+
+            Assert.IsTrue((await manager.DisableSourceItem(ItemId)).IsSuccess, "Once the mutex is released, disable succeeds");
         }
     }
 }
