@@ -122,6 +122,45 @@ namespace Certify.Tests.DeploymentTaskTests
             Assert.IsTrue(_lm.Requests.Any(r => r.Path == "/access/addcert"));
         }
 
+        // a LoadMaster holding an intermediate certificate it cannot read answers listintermediate with the openssl error and its own headers in the body
+        private const string UnreadableIntermediateOutput = "unable to load certificate\n140023973144384:error:0909006C:PEM routines:get_name:no start line:crypto/pem/pem_lib.c:745:Expecting: TRUSTED CERTIFICATE\n";
+
+        [TestMethod, TestCategory("KempLoadMaster")]
+        [DataRow("Content-Type: text/xml\nStatus: 500\n\n<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n<Response stat=\"500\" code=\"fail\">\n<Error>cannot read cert</Error>\n</Response>")]
+        [DataRow("Content-Type: text/json\nStatus: 500\n\n{\n\"code\": 500,\n\"message\": \"cannot read cert\",\n\"status\": \"fail\"\n}")]
+        public async Task DeploysWhenIntermediatesCannotBeListed(string response)
+        {
+            _lm.Certs.Add("www.example.com");
+            _lm.ListIntermediateResponse = UnreadableIntermediateOutput + response;
+
+            var results = await Execute("www.example.com");
+
+            Assert.IsTrue(results.All(r => r.IsSuccess), string.Join("; ", results.Select(r => r.Message)));
+
+            var warning = results.Single(r => r.IsWarning);
+            StringAssert.Contains(warning.Message, "could not list the intermediate certificates");
+            StringAssert.Contains(warning.Message, "cannot read cert");
+            StringAssert.Contains(warning.Message, "PEM routines:get_name:no start line");
+            Assert.IsFalse(warning.Message.Contains("Content-Type"));
+            Assert.IsFalse(warning.Message.Contains("Check the LoadMaster Address"));
+
+            Assert.AreEqual(_intermediateName, _lm.Requests.Single(r => r.Path == "/access/addintermediate").Query["cert"]);
+            Assert.AreEqual("1", _lm.Requests.Single(r => r.Path == "/access/addcert").Query["replace"]);
+        }
+
+        [TestMethod, TestCategory("KempLoadMaster")]
+        public async Task PreviewReportsIntermediatesCannotBeListed()
+        {
+            _lm.ListIntermediateResponse = UnreadableIntermediateOutput;
+
+            var results = await Execute("www.example.com", isPreviewOnly: true);
+
+            Assert.IsTrue(results.All(r => r.IsSuccess));
+            StringAssert.Contains(results.Single(r => r.IsWarning).Message, "unable to load certificate");
+            StringAssert.Contains(results.Last().Message, "Would add new certificate 'www.example.com' and add 1 intermediate certificate");
+            Assert.IsFalse(_lm.Requests.Any(r => r.Method == "POST"));
+        }
+
         [TestMethod, TestCategory("KempLoadMaster")]
         public async Task ReportsAccessDenied()
         {
@@ -196,9 +235,14 @@ namespace Certify.Tests.DeploymentTaskTests
         {
             _lm.ReturnHtml = true;
 
-            var results = await Execute("www.example.com");
+            var results = await Execute("www.example.com", credentials: ApiKeyCredentials("key+/="));
 
-            StringAssert.Contains(results.Single(r => !r.IsSuccess).Message, "unexpected response");
+            var failure = results.Single(r => !r.IsSuccess);
+            StringAssert.Contains(failure.Message, "unexpected response to 'listcert'");
+            StringAssert.Contains(failure.Message, "Check the LoadMaster Address");
+            StringAssert.Contains(failure.Message, "Response: <!DOCTYPE html>");
+            Assert.IsFalse(failure.Message.Contains("key+/="));
+            Assert.IsFalse(failure.Message.Contains("key%2B%2F%3D"));
         }
 
         [TestMethod, TestCategory("KempLoadMaster")]
@@ -274,6 +318,7 @@ namespace Certify.Tests.DeploymentTaskTests
             public HashSet<string> Intermediates { get; } = new HashSet<string>();
             public string AddCertError { get; set; }
             public string AddIntermediateError { get; set; }
+            public string ListIntermediateResponse { get; set; }
             public bool ReturnHtml { get; set; }
 
             public FakeLoadMaster(string username, string password, string apiKey)
@@ -292,7 +337,8 @@ namespace Certify.Tests.DeploymentTaskTests
 
                 if (ReturnHtml)
                 {
-                    return new FakeHttpResponse(200, "text/html", "<!DOCTYPE html><html><body>Login</body></html>");
+                    var echoed = r.Query.TryGetValue("apikey", out var key) ? $" /access/listcert?apikey={Uri.EscapeDataString(key)} ({key})" : "";
+                    return new FakeHttpResponse(200, "text/html", $"<!DOCTYPE html><html><body>Login{echoed}</body></html>");
                 }
 
                 switch (r.Path)
@@ -300,7 +346,7 @@ namespace Certify.Tests.DeploymentTaskTests
                     case "/access/listcert":
                         return Ok(List(Certs));
                     case "/access/listintermediate":
-                        return Ok(List(Intermediates));
+                        return ListIntermediateResponse != null ? new FakeHttpResponse(200, "text/xml", ListIntermediateResponse) : Ok(List(Intermediates));
                     case "/access/addcert":
                         if (AddCertError != null)
                         {

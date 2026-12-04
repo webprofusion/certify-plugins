@@ -25,6 +25,7 @@ namespace Certify.Providers.DeploymentTasks
         public DeploymentProviderDefinition GetDefinition(DeploymentProviderDefinition currentDefinition = null) => (currentDefinition ?? Definition);
 
         private const string LogPrefix = "Kemp LoadMaster";
+        private const int MaxResponseDetailLength = 400;
 
         // certificate names on the LoadMaster may only use these characters, and must not contain API parameter names
         private static readonly Regex ValidCertName = new Regex("^[A-Za-z0-9._-]{1,128}$", RegexOptions.Compiled);
@@ -140,13 +141,25 @@ namespace Certify.Providers.DeploymentTasks
             {
                 log?.Debug("{Prefix}: signing in using {SignIn:l}", LogPrefix, signIn.Description);
                 var existingCerts = await client.ListNames("listcert", cancellationToken);
-                var existingIntermediates = await client.ListNames("listintermediate", cancellationToken);
+
+                // the list only avoids adding intermediates again, so the certificate is still deployed if the LoadMaster cannot provide it
+                var existingIntermediates = new List<string>();
+                try
+                {
+                    existingIntermediates = await client.ListNames("listintermediate", cancellationToken);
+                }
+                catch (LoadMasterApiException exp)
+                {
+                    var msg = $"Kemp LoadMaster: could not list the intermediate certificates on the LoadMaster, so those in the certificate chain will be added without checking if they exist: {exp.Message}";
+                    log?.Warning(msg);
+                    results.Add(new ActionResult(msg, true) { IsWarning = true });
+                }
 
                 var replace = existingCerts.Contains(settings.CertName, StringComparer.OrdinalIgnoreCase);
                 var missingIntermediates = intermediates.Where(i => !existingIntermediates.Contains(i.Name, StringComparer.OrdinalIgnoreCase)).ToList();
 
                 log?.Debug("{Prefix}: found {Count} certificates, '{CertName:l}' {Decision:l}", LogPrefix, existingCerts.Count, settings.CertName, replace ? "exists and will be replaced" : "not found and will be added");
-                log?.Debug("{Prefix}: found {Count} intermediate certificates, missing: {Missing:l}", LogPrefix, existingIntermediates.Count,
+                log?.Debug("{Prefix}: found {Count} intermediate certificates, to add: {Missing:l}", LogPrefix, existingIntermediates.Count,
                     missingIntermediates.Any() ? string.Join(", ", missingIntermediates.Select(i => $"'{i.Subject}' ({i.Name})")) : "none");
 
                 if (!apply)
@@ -277,6 +290,7 @@ namespace Certify.Providers.DeploymentTasks
             private readonly HttpClient _http;
             private readonly SignIn _signIn;
             private readonly Certify.Models.Providers.ILog _log;
+            private bool _hasValidResponse;
 
             public LoadMasterClient(Uri address, SignIn signIn, bool allowInvalidTls, Certify.Models.Providers.ILog log)
             {
@@ -334,20 +348,36 @@ namespace Certify.Providers.DeploymentTasks
             {
                 var body = await response.Content.ReadAsStringAsync();
 
+                // a command which fails on the LoadMaster can write its error output and headers ahead of the XML (e.g. openssl errors for a stored
+                // certificate it cannot read), so the response is read from where the XML starts and the text before it is reported as detail
+                var xmlStart = body.IndexOf("<?xml", StringComparison.Ordinal);
+                if (xmlStart < 0)
+                {
+                    xmlStart = body.IndexOf("<Response", StringComparison.Ordinal);
+                }
+
+                var detail = Summarize(xmlStart > 0 ? body[..xmlStart] : "");
+
                 XDocument xml = null;
                 try
                 {
-                    xml = XDocument.Parse(body);
+                    xml = XDocument.Parse(xmlStart > 0 ? body[xmlStart..] : body);
                 }
                 catch (System.Xml.XmlException exp)
                 {
                     // not an API response, e.g. the address is not a LoadMaster or the API interface is disabled
-                    _log?.Debug("{Prefix}: response to '{Command:l}' is not XML ({ContentType:l}, {Length} characters): {Error:l}", LogPrefix, command,
-                        response.Content.Headers.ContentType?.ToString() ?? "no content type", body.Length, exp.Message);
+                    _log?.Debug("{Prefix}: response to '{Command:l}' is not XML ({ContentType:l}, {Length} characters, {Error:l}): {Body:l}", LogPrefix, command,
+                        response.Content.Headers.ContentType?.ToString() ?? "no content type", body.Length, exp.Message, Summarize(body));
                 }
 
                 var root = xml?.Root;
                 var error = root?.Element("Error")?.Value?.Trim();
+
+                if (detail.Length > 0)
+                {
+                    _log?.Debug("{Prefix}: response to '{Command:l}' has output before the XML: {Detail:l}", LogPrefix, command, detail);
+                    error = string.IsNullOrEmpty(error) ? detail : $"{error} ({detail})";
+                }
 
                 if (response.StatusCode == HttpStatusCode.Unauthorized || response.StatusCode == HttpStatusCode.Forbidden)
                 {
@@ -357,8 +387,13 @@ namespace Certify.Providers.DeploymentTasks
 
                 if (root == null || root.Name.LocalName != "Response")
                 {
-                    throw new LoadMasterApiException($"unexpected response to '{command}' (HTTP {(int)response.StatusCode}). Check the LoadMaster Address and that the API interface is enabled (Certificates & Security > Remote Access).");
+                    var received = Summarize(body);
+                    var hint = _hasValidResponse ? "" : " Check the LoadMaster Address and that the API interface is enabled (Certificates & Security > Remote Access).";
+                    throw new LoadMasterApiException($"unexpected response to '{command}' (HTTP {(int)response.StatusCode}).{hint}"
+                        + (received.Length > 0 ? $" Response: {received}" : ""));
                 }
+
+                _hasValidResponse = true;
 
                 if (string.Equals((string)root.Attribute("code"), "ok", StringComparison.OrdinalIgnoreCase))
                 {
@@ -368,6 +403,25 @@ namespace Certify.Providers.DeploymentTasks
                 _log?.Debug("{Prefix}: '{Command:l}' returned stat {Stat:l}, code {Code:l}: {Error:l}", LogPrefix, command,
                     (string)root.Attribute("stat") ?? "(none)", (string)root.Attribute("code") ?? "(none)", string.IsNullOrWhiteSpace(error) ? "(no error message)" : error);
                 return (false, string.IsNullOrWhiteSpace(error) ? $"'{command}' failed (HTTP {(int)response.StatusCode})" : error, xml);
+            }
+
+            /// <summary>
+            /// Response text on one line for a message or the log, without the headers a failed command writes into the body, shortened if long
+            /// </summary>
+            private string Summarize(string text)
+            {
+                var lines = text.Split('\n').Select(l => l.Trim())
+                    .Where(l => l.Length > 0 && !l.StartsWith("Content-Type:", StringComparison.OrdinalIgnoreCase) && !l.StartsWith("Status:", StringComparison.OrdinalIgnoreCase));
+
+                var summary = string.Join(" ", lines);
+                if (_signIn.UsesApiKey)
+                {
+                    summary = summary
+                        .Replace(Uri.EscapeDataString(_signIn.ApiKey), "***", StringComparison.Ordinal)
+                        .Replace(_signIn.ApiKey, "***", StringComparison.Ordinal);
+                }
+
+                return summary.Length > MaxResponseDetailLength ? summary[..MaxResponseDetailLength] + "..." : summary;
             }
 
             public void Dispose() => _http.Dispose();
