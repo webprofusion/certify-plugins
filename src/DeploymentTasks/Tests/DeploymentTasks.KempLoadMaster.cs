@@ -21,6 +21,7 @@ namespace Certify.Tests.DeploymentTaskTests
     {
         private FakeLoadMaster _lm;
         private string _pfxPath;
+        private string _intermediateThumbprint;
         private string _intermediateName;
 
         [TestInitialize]
@@ -31,7 +32,8 @@ namespace Certify.Tests.DeploymentTaskTests
             _lm = new FakeLoadMaster("admin", "secret", "key+/=");
             var (pfxPath, intermediates) = TestCertificates.CreatePfxWithChain();
             _pfxPath = pfxPath;
-            _intermediateName = $"certify-ca-{intermediates[0]}";
+            _intermediateThumbprint = intermediates[0];
+            _intermediateName = $"certify-Test-Intermediate-1-{_intermediateThumbprint}";
         }
 
         [TestCleanup]
@@ -120,6 +122,38 @@ namespace Certify.Tests.DeploymentTaskTests
             Assert.IsTrue(results.All(r => r.IsSuccess));
             Assert.IsTrue(results.Any(r => r.IsWarning && r.Message.Contains("Filename already exists")));
             Assert.IsTrue(_lm.Requests.Any(r => r.Path == "/access/addcert"));
+        }
+
+        [TestMethod, TestCategory("KempLoadMaster")]
+        public async Task SkipsIntermediateStoredUnderAnotherName()
+        {
+            // the intermediate as a first deployment stores it, renamed as if the LoadMaster or an administrator had added it
+            await Execute("www.example.com");
+            _lm.Intermediates["R11"] = _lm.Intermediates[_intermediateName];
+            _lm.Intermediates.Remove(_intermediateName);
+            _lm.Intermediates["broken"] = "not a certificate";
+            _lm.Intermediates[$"certify-ca-{new string('0', 40)}"] = "another intermediate this task added";
+            _lm.Requests.Clear();
+
+            var results = await Execute("www.example.com");
+
+            Assert.IsTrue(results.All(r => r.IsSuccess && !r.IsWarning), string.Join("; ", results.Select(r => r.Message)));
+            Assert.IsFalse(_lm.Requests.Any(r => r.Path == "/access/addintermediate"));
+            Assert.IsTrue(_lm.Requests.Any(r => r.Path == "/access/readintermediate" && r.Query["cert"] == "R11"));
+            Assert.IsFalse(_lm.Requests.Any(r => r.Path == "/access/readintermediate" && r.Query["cert"].StartsWith("certify-")), "intermediates this task named are matched by name");
+            Assert.IsTrue(_lm.Requests.Any(r => r.Path == "/access/addcert"));
+        }
+
+        [TestMethod, TestCategory("KempLoadMaster")]
+        public async Task RecognisesIntermediateNamedByEarlierVersion()
+        {
+            _lm.Intermediates[$"certify-ca-{_intermediateThumbprint}"] = "";
+            _lm.Intermediates["R11"] = "";
+
+            var results = await Execute("www.example.com");
+
+            Assert.IsTrue(results.All(r => r.IsSuccess));
+            Assert.IsFalse(_lm.Requests.Any(r => r.Path == "/access/addintermediate" || r.Path == "/access/readintermediate"));
         }
 
         // a LoadMaster holding an intermediate certificate it cannot read answers listintermediate with the openssl error and its own headers in the body
@@ -315,7 +349,7 @@ namespace Certify.Tests.DeploymentTaskTests
             public string Address => _server.Address;
             public List<FakeHttpRequest> Requests => _server.Requests;
             public HashSet<string> Certs { get; } = new HashSet<string>();
-            public HashSet<string> Intermediates { get; } = new HashSet<string>();
+            public Dictionary<string, string> Intermediates { get; } = new Dictionary<string, string>();
             public string AddCertError { get; set; }
             public string AddIntermediateError { get; set; }
             public string ListIntermediateResponse { get; set; }
@@ -346,7 +380,9 @@ namespace Certify.Tests.DeploymentTaskTests
                     case "/access/listcert":
                         return Ok(List(Certs));
                     case "/access/listintermediate":
-                        return ListIntermediateResponse != null ? new FakeHttpResponse(200, "text/xml", ListIntermediateResponse) : Ok(List(Intermediates));
+                        return ListIntermediateResponse != null ? new FakeHttpResponse(200, "text/xml", ListIntermediateResponse) : Ok(List(Intermediates.Keys));
+                    case "/access/readintermediate":
+                        return Intermediates.TryGetValue(r.Query["cert"], out var pem) ? Ok($"<Data><certificate>{pem}</certificate></Data>") : Fail("Unknown certificate");
                     case "/access/addcert":
                         if (AddCertError != null)
                         {
@@ -366,7 +402,7 @@ namespace Certify.Tests.DeploymentTaskTests
                             return Fail(AddIntermediateError);
                         }
 
-                        Intermediates.Add(r.Query["cert"]);
+                        Intermediates[r.Query["cert"]] = r.Body;
                         return Ok("Intermediate Certificate Successfully Installed");
                     default:
                         return Fail("Unknown command");

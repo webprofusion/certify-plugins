@@ -4,6 +4,8 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -30,6 +32,9 @@ namespace Certify.Providers.DeploymentTasks
         // certificate names on the LoadMaster may only use these characters, and must not contain API parameter names
         private static readonly Regex ValidCertName = new Regex("^[A-Za-z0-9._-]{1,128}$", RegexOptions.Compiled);
         private static readonly string[] ReservedCertNameWords = { "ident", "cfile", "kfile", "ffile", "replace", "password" };
+
+        // names this task gives intermediates end with the certificate's SHA-1 thumbprint
+        private static readonly Regex NamedByThumbprint = new Regex("-[0-9a-f]{40}$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         static KempLoadMaster()
         {
@@ -131,7 +136,7 @@ namespace Certify.Providers.DeploymentTasks
 
             var certAndKeyPem = hasCertificate ? certificate.Result.KeyPem + certificate.Result.CertPem : null;
             var intermediates = (certificate.Result?.Intermediates ?? new List<DeviceCaCertificate>())
-                .Select(i => (Name: $"certify-ca-{i.Thumbprint}", i.Subject, i.Pem))
+                .Select(i => (Name: IntermediateName(i), i.Thumbprint, i.Subject, i.Pem))
                 .ToList();
 
             var signIn = SignIn.FromCredentials(execParams.Credentials);
@@ -156,7 +161,24 @@ namespace Certify.Providers.DeploymentTasks
                 }
 
                 var replace = existingCerts.Contains(settings.CertName, StringComparer.OrdinalIgnoreCase);
-                var missingIntermediates = intermediates.Where(i => !existingIntermediates.Contains(i.Name, StringComparer.OrdinalIgnoreCase)).ToList();
+
+                // an intermediate is present if a name ends with its thumbprint, as this task names them. Otherwise the certificates stored under
+                // other names are compared with it, so one the LoadMaster or an administrator added is not added again.
+                var missingIntermediates = intermediates.Where(i => !existingIntermediates.Any(n => n.EndsWith("-" + i.Thumbprint, StringComparison.OrdinalIgnoreCase))).ToList();
+
+                foreach (var name in existingIntermediates.Where(n => !NamedByThumbprint.IsMatch(n)))
+                {
+                    if (!missingIntermediates.Any())
+                    {
+                        break;
+                    }
+
+                    var thumbprint = await client.ReadIntermediateThumbprint(name, cancellationToken);
+                    if (missingIntermediates.RemoveAll(i => i.Thumbprint == thumbprint) > 0)
+                    {
+                        log?.Debug("{Prefix}: intermediate certificate {Thumbprint:l} is already stored as '{Name:l}'", LogPrefix, thumbprint, name);
+                    }
+                }
 
                 log?.Debug("{Prefix}: found {Count} certificates, '{CertName:l}' {Decision:l}", LogPrefix, existingCerts.Count, settings.CertName, replace ? "exists and will be replaced" : "not found and will be added");
                 log?.Debug("{Prefix}: found {Count} intermediate certificates, to add: {Missing:l}", LogPrefix, existingIntermediates.Count,
@@ -196,7 +218,7 @@ namespace Certify.Providers.DeploymentTasks
                     log?.Debug("{Prefix}: adding intermediate certificate '{Name:l}' {Outcome:l}", LogPrefix, intermediate.Name, addIntermediate.IsSuccess ? "succeeded" : "failed: " + addIntermediate.Message);
                     if (!addIntermediate.IsSuccess)
                     {
-                        // the same intermediate may already be present under another name, so this does not stop the certificate update
+                        // the LoadMaster may still have the intermediate, so this does not stop the certificate update
                         var msg = $"Kemp LoadMaster: could not add intermediate certificate {intermediate.Subject}: {addIntermediate.Message}";
                         log?.Warning(msg);
                         results.Add(new ActionResult(msg, true) { IsWarning = true });
@@ -235,6 +257,26 @@ namespace Certify.Providers.DeploymentTasks
                 results.Add(new ActionResult($"Kemp LoadMaster: request to {settings.Address} timed out.", false));
                 return results;
             }
+        }
+
+        /// <summary>
+        /// The name an intermediate is added under, e.g. certify-R11-{thumbprint}: its common name so it can be recognised in the LoadMaster's list,
+        /// and its thumbprint so each certificate has one name. Without a usable common name this is certify-ca-{thumbprint}.
+        /// </summary>
+        private static string IntermediateName(DeviceCaCertificate intermediate)
+        {
+            var label = Regex.Replace(intermediate.Subject ?? "", "[^A-Za-z0-9._]+", "-").Trim('-');
+            if (label.Length > 64)
+            {
+                label = label[..64].TrimEnd('-');
+            }
+
+            if (label.Length == 0 || ReservedCertNameWords.Any(w => label.Contains(w, StringComparison.OrdinalIgnoreCase)))
+            {
+                label = "ca";
+            }
+
+            return $"certify-{label}-{intermediate.Thumbprint}";
         }
 
         private static (string AddressText, Uri Address, string CertName, bool AllowInvalidTls) GetSettings(DeploymentTaskExecutionParams execParams)
@@ -318,6 +360,33 @@ namespace Certify.Providers.DeploymentTasks
 
                 // <Success><Data><cert><name>example</name>...</cert>...</Data></Success>
                 return result.Xml?.Descendants("cert").Select(c => c.Element("name")?.Value).Where(n => !string.IsNullOrEmpty(n)).ToList() ?? new List<string>();
+            }
+
+            /// <summary>
+            /// The SHA-1 thumbprint (lower case hex) of a stored intermediate certificate, or null if the LoadMaster does not return a certificate for it
+            /// </summary>
+            public async Task<string> ReadIntermediateThumbprint(string name, CancellationToken cancellationToken)
+            {
+                try
+                {
+                    using var response = await _http.GetAsync(GetRequestUri("readintermediate", new Dictionary<string, string> { { "cert", name } }), cancellationToken);
+                    var result = await ReadResult("readintermediate", response);
+
+                    // <Success><Data><certificate>-----BEGIN CERTIFICATE-----...</certificate></Data></Success>
+                    var pem = result.Xml?.Descendants("certificate").FirstOrDefault()?.Value;
+                    if (!result.IsSuccess || string.IsNullOrWhiteSpace(pem))
+                    {
+                        return null;
+                    }
+
+                    using var certificate = X509Certificate2.CreateFromPem(pem);
+                    return certificate.Thumbprint.ToLowerInvariant();
+                }
+                catch (Exception exp) when (exp is LoadMasterApiException || exp is CryptographicException)
+                {
+                    _log?.Debug("{Prefix}: could not read intermediate certificate '{Name:l}': {Error:l}", LogPrefix, name, exp.Message);
+                    return null;
+                }
             }
 
             public async Task<(bool IsSuccess, string Message, XDocument Xml)> Post(string command, Dictionary<string, string> query, string body, CancellationToken cancellationToken)
