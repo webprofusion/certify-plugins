@@ -405,6 +405,12 @@ namespace Certify.Tests.DeploymentTaskTests
                     return Error(404, 258, "No such resource");
                 }
 
+                // NITRO does not accept parameters on the Content-Type, such as a charset
+                if (!string.IsNullOrEmpty(r.Body) && r.Header("Content-Type") != "application/json")
+                {
+                    return Error(406, 1, "Invalid format: Possible encoding values in Content-Type  can be xml or json only");
+                }
+
                 var resource = r.Path[ApiPath.Length..];
                 var action = r.Query.GetValueOrDefault("action");
                 var body = string.IsNullOrEmpty(r.Body) ? null : JsonNode.Parse(r.Body);

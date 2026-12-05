@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -460,7 +461,8 @@ namespace Certify.Providers.DeploymentTasks
             public async Task<NitroResult> Post(string resource, string action, JsonObject properties, CancellationToken cancellationToken)
             {
                 var body = new JsonObject { [resource] = properties };
-                using var content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
+                // NITRO rejects a Content-Type with a charset parameter (406: "Possible encoding values in Content-Type can be xml or json only")
+                using var content = new StringContent(body.ToJsonString(), new MediaTypeHeaderValue("application/json"));
                 using var response = await _http.PostAsync(action == null ? resource : $"{resource}?action={action}", content, cancellationToken);
 
                 return await ReadResult(resource, response);
