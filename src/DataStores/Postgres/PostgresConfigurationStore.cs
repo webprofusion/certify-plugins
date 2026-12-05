@@ -263,6 +263,9 @@ namespace Certify.Datastore.Postgres
 
                 await _retryPolicy.ExecuteAsync(async () =>
                 {
+                    // a retry starts again, so drop anything read by a failed attempt
+                    items.Clear();
+
                     using (var conn = new NpgsqlConnection(_connectionString))
                     {
                         await conn.OpenAsync();
@@ -311,7 +314,10 @@ namespace Certify.Datastore.Postgres
             }
             catch (Exception ex)
             {
+                // thrown, not returned as an empty list: a caller cannot tell an empty result from a failed read, and
+                // hub startup treats a store with no security principals as a first run
                 _log?.Error(ex, "Failed to get configuration items of type {ItemType}", itemType);
+                throw;
             }
 
             return items;

@@ -235,52 +235,60 @@ namespace Certify.Datastore.SQLite
             {
                 using var dbLock = await _dbMutex.Acquire().ConfigureAwait(false);
 
-                using (var db = new SqliteConnection($"Data Source={path}"))
+                await _retryPolicy.ExecuteAsync(async () =>
                 {
-                    await db.OpenAsync();
+                    // a retry starts again, so drop anything read by a failed attempt
+                    items.Clear();
 
-                    var queryParameters = new List<SqliteParameter>();
-                    var conditions = new List<string>();
-                    var sql = "SELECT id, itemtype, config, itemvalue FROM manageditem";
-
-                    if (!string.IsNullOrEmpty(itemType))
+                    using (var db = new SqliteConnection($"Data Source={path}"))
                     {
-                        sql += " WHERE itemtype = @itemType";
-                        queryParameters.Add(new SqliteParameter("@itemType", itemType));
-                    }
+                        await db.OpenAsync();
 
-                    if (!string.IsNullOrEmpty(id))
-                    {
-                        sql += string.IsNullOrEmpty(itemType) ? " WHERE id = @id" : " AND id = @id";
-                        queryParameters.Add(new SqliteParameter("@id", id));
-                    }
+                        var queryParameters = new List<SqliteParameter>();
+                        var sql = "SELECT id, itemtype, config, itemvalue FROM manageditem";
 
-                    sql += " ORDER BY id";
-
-                    using (var cmd = new SqliteCommand(sql, db))
-                    {
-                        cmd.Parameters.AddRange(queryParameters.ToArray());
-
-                        using (var reader = await cmd.ExecuteReaderAsync())
+                        if (!string.IsNullOrEmpty(itemType))
                         {
-                            while (await reader.ReadAsync())
+                            sql += " WHERE itemtype = @itemType";
+                            queryParameters.Add(new SqliteParameter("@itemType", itemType));
+                        }
+
+                        if (!string.IsNullOrEmpty(id))
+                        {
+                            sql += string.IsNullOrEmpty(itemType) ? " WHERE id = @id" : " AND id = @id";
+                            queryParameters.Add(new SqliteParameter("@id", id));
+                        }
+
+                        sql += " ORDER BY id";
+
+                        using (var cmd = new SqliteCommand(sql, db))
+                        {
+                            cmd.Parameters.AddRange(queryParameters.ToArray());
+
+                            using (var reader = await cmd.ExecuteReaderAsync())
                             {
-                                var configItem = new SerializedConfigurationItem
+                                while (await reader.ReadAsync())
                                 {
-                                    Id = (string)reader["id"],
-                                    ItemType = (string)reader["itemtype"],
-                                    Config = (string)reader["config"],
-                                    ItemValue = reader["itemvalue"] as string
-                                };
-                                items.Add(configItem);
+                                    var configItem = new SerializedConfigurationItem
+                                    {
+                                        Id = (string)reader["id"],
+                                        ItemType = (string)reader["itemtype"],
+                                        Config = (string)reader["config"],
+                                        ItemValue = reader["itemvalue"] as string
+                                    };
+                                    items.Add(configItem);
+                                }
                             }
                         }
                     }
-                }
+                });
             }
             catch (Exception ex)
             {
+                // thrown, not returned as an empty list: a caller cannot tell an empty result from a failed read, and
+                // hub startup treats a store with no security principals as a first run
                 _log?.Error(ex, "Failed to get configuration items of type {ItemType}", itemType);
+                throw;
             }
 
             return items;
