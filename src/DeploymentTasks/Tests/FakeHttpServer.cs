@@ -17,6 +17,11 @@ namespace Certify.Tests.DeploymentTaskTests
     {
         public string Method { get; init; }
         public string Path { get; init; }
+
+        /// <summary>
+        /// The request target as it was sent, with any percent-encoding kept
+        /// </summary>
+        public string RawTarget { get; init; }
         public Dictionary<string, string> Query { get; init; }
         public Dictionary<string, string> Headers { get; init; }
         public string Body { get; init; }
@@ -162,6 +167,7 @@ namespace Certify.Tests.DeploymentTaskTests
             {
                 Method = requestLine[0],
                 Path = Uri.UnescapeDataString(target.AbsolutePath),
+                RawTarget = requestLine[1],
                 Query = query.AllKeys.Where(k => k != null).ToDictionary(k => k, k => query[k]),
                 Headers = headers,
                 Body = Encoding.UTF8.GetString(body),

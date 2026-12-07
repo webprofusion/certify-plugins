@@ -40,6 +40,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\..\..\certify\src\Certify.Models\Certify.Models.csproj" />
+    <ProjectReference Include="..\..\..\..\certify\src\Certify.Server\Certify.Server.Hub.Api.Client\Certify.Server.Hub.Api.Client.csproj" />
     <ProjectReference Include="..\..\..\..\certify\src\Certify.Shared.Extensions\Certify.Shared.Extensions.csproj" />
     <ProjectReference Include="..\..\..\..\certify\src\Certify.Shared\Certify.Shared.Core.csproj" />
   </ItemGroup>

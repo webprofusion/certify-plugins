@@ -35,6 +35,11 @@ namespace Certify.Providers.DeploymentTasks
         public const string ConjurApiKey = "ExternalAuth.CyberArk.ConjurApiKey";
 
         /// <summary>
+        /// Aruba ClearPass Guest OAuth2 API client: client_id, client_secret
+        /// </summary>
+        public const string ArubaClearPass = "ExternalAuth.Aruba.ClearPass";
+
+        /// <summary>
         /// All credential types in the index. New definitions each call, so callers cannot change the originals
         /// </summary>
         public static List<ChallengeProviderDefinition> GetAll() => new List<ChallengeProviderDefinition>
@@ -110,6 +115,19 @@ namespace Certify.Providers.DeploymentTasks
                     new ProviderParameter{ Key="api_key", Name="API Key", IsRequired=true, IsPassword=true, IsCredential=true, Description="API key of the host (or user)" },
                     new ProviderParameter{ Key="ca_data", Name="CA Certificate", IsRequired=false, IsCredential=true, Type=OptionType.MultiLineText, Description="(optional) CA certificate of the Conjur server's TLS certificate, in PEM format, e.g. conjur-myorg.pem. If set, only this CA is trusted. Leave blank if the Conjur server certificate is publicly trusted." },
                     new ProviderParameter{ Key="allow_invalid_tls", Name="Allow Invalid TLS Certificate", IsRequired=false, IsCredential=true, Type=OptionType.Boolean, Value="false", Description="Don't check the Conjur server's TLS certificate. Not recommended: set the CA Certificate instead." }
+                },
+                ChallengeType = "",
+                HandlerType = ChallengeHandlerType.INTERNAL
+            },
+            new ChallengeProviderDefinition
+            {
+                Id = ArubaClearPass,
+                Title = "Aruba ClearPass API Client",
+                Description = "ClearPass Guest OAuth2 API client (client_credentials grant)",
+                ProviderParameters = new List<ProviderParameter>
+                {
+                    new ProviderParameter{ Key="client_id", Name="Client ID", IsRequired=true, IsCredential=true, Description="Client ID of the API client created under ClearPass Guest > Administration > API Services > API Clients." },
+                    new ProviderParameter{ Key="client_secret", Name="Client Secret", IsRequired=true, IsPassword=true, IsCredential=true, Description="Client Secret of the ClearPass API client." }
                 },
                 ChallengeType = "",
                 HandlerType = ChallengeHandlerType.INTERNAL
