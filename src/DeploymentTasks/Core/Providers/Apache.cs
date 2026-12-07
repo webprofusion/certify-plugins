@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Certify.Config;
 using Certify.Models;
 using Certify.Models.Config;
 
@@ -36,8 +37,8 @@ namespace Certify.Providers.DeploymentTasks
                 SupportsRemoteTarget = true,
                 ProviderParameters = new System.Collections.Generic.List<ProviderParameter>
                 {
-                     new ProviderParameter{ Key="path_cert", Name="Output filepath for cert", IsRequired=true, IsCredential=false, Description="e.g. /somewhere/cert.pem" },
-                     new ProviderParameter{ Key="path_key", Name="Output filepath for key", IsRequired=true, IsCredential=false, Description="e.g. /somewhere/privkey.pem"  },
+                     new ProviderParameter{ Key="path_cert", Name="Output filepath for cert", IsRequired=false, IsCredential=false, Description="(Optional) e.g. /somewhere/cert.pem" },
+                     new ProviderParameter{ Key="path_key", Name="Output filepath for key", IsRequired=false, IsCredential=false, Description="(Optional) e.g. /somewhere/privkey.pem"  },
                      new ProviderParameter{ Key="path_fullchain", Name="Output filepath for full chain", IsRequired=false, IsCredential=false, Description="(Optional) e.g. /somewhere/fullchain.pem"  },
                      new ProviderParameter{ Key="path_chain", Name="Output filepath for CA chain", IsRequired=false, IsCredential=false, Description="(Optional) e.g. /somewhere/chain.pem"  },
                 }
@@ -45,42 +46,46 @@ namespace Certify.Providers.DeploymentTasks
 
         }
 
+        /// <summary>
+        /// Output file parameters and the export type each one writes, in export order
+        /// </summary>
+        private static readonly (string Key, string ExportType, string Label)[] _outputs =
+        [
+            ("path_cert", "pemcrt", "certificate file"),
+            ("path_key", "pemkey", "key file"),
+            ("path_chain", "pemintermediates", "CA chain file (intermediates)"),
+            ("path_fullchain", "pemcrtpartialchain", "full chain file (excluding root)"),
+        ];
+
+        private static string GetOutputPath(DeploymentTaskConfig settings, string key)
+            => settings.Parameters?.FirstOrDefault(p => p.Key == key)?.Value?.Trim();
+
         public new async Task<List<ActionResult>> Execute(DeploymentTaskExecutionParams execParams)
         {
             var definition = GetDefinition(execParams.Definition);
-            var settings = execParams.Settings;
 
-            // for each item, execute a certificate export
-            var results = new List<ActionResult>();
+            var results = await Validate(execParams);
 
-            var managedCert = ManagedCertificate.GetManagedCertificate(execParams.Subject);
-
-            var certPath = settings.Parameters.FirstOrDefault(p => p.Key == "path_cert");
-            if (!string.IsNullOrWhiteSpace(certPath?.Value))
+            if (results.Any(r => r.IsSuccess == false))
             {
-                execParams.Log.Information(definition.Title + ":: Exporting PEM format certificate file");
-                results.AddRange(await base.Execute(new DeploymentTaskExecutionParams(execParams, definition), certPath.Value, "pemcrt"));
+                return results;
             }
 
-            var keyPath = settings.Parameters.FirstOrDefault(p => p.Key == "path_key");
-            if (!string.IsNullOrWhiteSpace(keyPath?.Value) && !results.Any(r => r.IsSuccess == false))
+            // export each file which has an output path, stopping at the first failure
+            foreach (var output in _outputs)
             {
-                execParams.Log.Information(definition.Title + ":: Exporting PEM format key file");
-                results.AddRange(await base.Execute(new DeploymentTaskExecutionParams(execParams, definition), keyPath.Value, "pemkey"));
-            }
+                var path = GetOutputPath(execParams.Settings, output.Key);
 
-            var chainPath = settings.Parameters.FirstOrDefault(p => p.Key == "path_chain");
-            if (!string.IsNullOrWhiteSpace(chainPath?.Value) && !results.Any(r => r.IsSuccess == false))
-            {
-                execParams.Log.Information(definition.Title + ":: Exporting PEM format CA chain file (intermediates)");
-                results.AddRange(await base.Execute(new DeploymentTaskExecutionParams(execParams, definition), chainPath.Value, "pemintermediates"));
-            }
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    execParams.Log.Information($"{definition.Title}:: Exporting PEM format {output.Label}");
+                    results.AddRange(await base.Execute(new DeploymentTaskExecutionParams(execParams, definition), path, output.ExportType));
 
-            var fullchainPath = settings.Parameters.FirstOrDefault(p => p.Key == "path_fullchain");
-            if (!string.IsNullOrWhiteSpace(fullchainPath?.Value) && !results.Any(r => r.IsSuccess == false))
-            {
-                execParams.Log.Information(definition.Title + ":: Exporting PEM format full chain file (excluding root)");
-                results.AddRange(await base.Execute(new DeploymentTaskExecutionParams(execParams, definition), fullchainPath.Value, "pemcrtpartialchain"));
+                    if (results.Any(r => r.IsSuccess == false))
+                    {
+                        break;
+                    }
+                }
             }
 
             return results;
@@ -88,62 +93,35 @@ namespace Certify.Providers.DeploymentTasks
 
         public new async Task<List<ActionResult>> Validate(DeploymentTaskExecutionParams execParams)
         {
-
-            // for each item, execute a certificate export
             var results = new List<ActionResult>();
-            var settings = execParams.Settings;
 
-            var managedCert = ManagedCertificate.GetManagedCertificate(execParams.Subject);
+            var settings = execParams?.Settings;
 
-            // validate that we have at least a cert or fullchain being exported
-            if (string.IsNullOrWhiteSpace(settings.Parameters.FirstOrDefault(p => p.Key == "path_cert")?.Value)
-                 && string.IsNullOrWhiteSpace(settings.Parameters.FirstOrDefault(p => p.Key == "path_fullchain")?.Value))
+            if (settings == null)
             {
-                results.Add(new ActionResult
-                {
-                    IsSuccess = false,
-                    Message = $"Required: {Definition.ProviderParameters.First(f => f.Key == "path_cert").Name} or {Definition.ProviderParameters.First(f => f.Key == "path_fullchain").Name}"
-                });
+                results.Add(new ActionResult { IsSuccess = false, Message = "Deployment settings are missing." });
                 return results;
             }
 
-            var certPath = settings.Parameters.FirstOrDefault(p => p.Key == "path_cert");
-            if (!string.IsNullOrWhiteSpace(certPath?.Value))
+            var outputs = _outputs
+                .Select(o => (o.ExportType, Path: GetOutputPath(settings, o.Key)))
+                .Where(o => !string.IsNullOrWhiteSpace(o.Path))
+                .ToList();
+
+            // any of the files can be left out, but there has to be something to export
+            if (outputs.Count == 0)
             {
-                results.AddRange(await base.Validate(execParams, certPath.Value, "pemcrt"));
-            }
-
-            var keyPath = settings.Parameters.FirstOrDefault(p => p.Key == "path_key");
-            if (string.IsNullOrWhiteSpace(keyPath?.Value))
-            {
-                // key export is always required
-
-                results.Add(new ActionResult
-                {
-                    IsSuccess = false,
-                    Message = "Required: " + Definition.ProviderParameters.First(f => f.Key == "path_key").Name
-                });
-
+                results.Add(new ActionResult { IsSuccess = false, Message = "At least one output filepath is required." });
                 return results;
             }
-            else
-            {
-                results.AddRange(await base.Validate(execParams, keyPath.Value, "pemkey"));
-            }
 
-            // if we have no validation errors so far, check for chain and fullchain exports
-            if (!results.Any(r => r.IsSuccess == false))
+            foreach (var output in outputs)
             {
-                var chainPath = settings.Parameters.FirstOrDefault(p => p.Key == "path_chain");
-                if (!string.IsNullOrWhiteSpace(chainPath?.Value))
-                {
-                    results.AddRange(await base.Validate(execParams, chainPath.Value, "pemintermediates"));
-                }
+                results.AddRange(await base.Validate(execParams, output.Path, output.ExportType));
 
-                var fullchainPath = settings.Parameters.FirstOrDefault(p => p.Key == "path_fullchain");
-                if (!string.IsNullOrWhiteSpace(fullchainPath?.Value))
+                if (results.Any(r => r.IsSuccess == false))
                 {
-                    results.AddRange(await base.Validate(execParams, fullchainPath.Value, "pemcrtpartialchain"));
+                    break;
                 }
             }
 
