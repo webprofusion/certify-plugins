@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -241,6 +243,208 @@ namespace Certify.Tests.DeploymentTaskTests
         }
 
         [TestMethod, TestCategory("FortiGate")]
+        public async Task PreviewListsTargetsForAlreadyImportedCertificate()
+        {
+            var fp = GetCurrentLeafSha256Colon();
+            _fgt.LocalCerts.Add(Previous);
+            _fgt.CertFingerprints[Previous] = fp;
+            _fgt.SetObject("firewall/vip", "web-vip", new JsonObject { ["name"] = "web-vip", ["ssl-certificate"] = List(Previous) });
+            _fgt.SetObject("firewall/vip", "api-vip", new JsonObject { ["name"] = "api-vip", ["ssl-certificate"] = List(Previous) });
+
+            var results = await Execute("www_example_com", isPreviewOnly: true);
+
+            Assert.IsTrue(results.All(r => r.IsSuccess && !r.IsWarning), Messages(results));
+            var message = results.Single().Message;
+            StringAssert.Contains(message, $"Certificate is already imported as '{Previous}'");
+            StringAssert.Contains(message, "currently used by 2 target(s) which will be updated on the next renewal");
+            StringAssert.Contains(message, "firewall.vip 'web-vip' ssl-certificate");
+            StringAssert.Contains(message, "firewall.vip 'api-vip' ssl-certificate");
+            Assert.IsTrue(_fgt.Requests.All(r => r.Method == "GET"));
+        }
+
+        [TestMethod, TestCategory("FortiGate")]
+        public async Task ReusesAlreadyImportedCertificateWhenUpToDate()
+        {
+            var fp = GetCurrentLeafSha256Colon();
+            _fgt.LocalCerts.Add(Previous);
+            _fgt.CertFingerprints[Previous] = fp;
+            _fgt.SetObject("firewall/vip", "web-vip", new JsonObject { ["name"] = "web-vip", ["ssl-certificate"] = List(Previous) });
+
+            var results = await Execute("www_example_com");
+
+            Assert.IsTrue(results.All(r => r.IsSuccess && !r.IsWarning), Messages(results));
+            StringAssert.Contains(results.Last().Message, "already imported and up to date");
+            Assert.IsFalse(_fgt.Requests.Any(r => r.Method == "POST" || r.Method == "PUT" || r.Method == "DELETE"));
+            Assert.IsTrue(_fgt.LocalCerts.Contains(Previous));
+        }
+
+        [TestMethod, TestCategory("FortiGate")]
+        public async Task ReusesAlreadyImportedCertificateAndCompletesPendingReferences()
+        {
+            const string alreadyImported = "www_example_com_261208110000";
+            var fp = GetCurrentLeafSha256Colon();
+            _fgt.LocalCerts.Add(Previous);
+            _fgt.LocalCerts.Add(alreadyImported);
+            _fgt.CertFingerprints[alreadyImported] = fp;
+            _fgt.SetObject("firewall/vip", "web-vip", new JsonObject { ["name"] = "web-vip", ["ssl-certificate"] = List(Previous) });
+
+            var results = await Execute("www_example_com");
+
+            Assert.IsTrue(results.All(r => r.IsSuccess && !r.IsWarning), Messages(results));
+            StringAssert.Contains(results.Last().Message, $"reused already-imported certificate '{alreadyImported}'");
+            Assert.IsFalse(_fgt.Requests.Any(r => r.Method == "POST"), "should not re-import an already imported certificate");
+            CollectionAssert.AreEqual(new[] { alreadyImported }, Names(_fgt.GetObject("firewall/vip", "web-vip")["ssl-certificate"]));
+            Assert.IsFalse(_fgt.LocalCerts.Contains(Previous), "older certificate is deleted");
+            Assert.IsTrue(_fgt.LocalCerts.Contains(alreadyImported));
+        }
+
+        [TestMethod, TestCategory("FortiGate")]
+        public async Task GlobalVdomImportsWithGlobalScopeAndDeletesGlobalPath()
+        {
+            _fgt.LocalCerts.Add(Previous);
+            _fgt.CertRanges[Previous] = "global";
+            _fgt.SetObject("system/global", null, new JsonObject { ["admin-server-cert"] = Previous });
+
+            var results = await Execute("www_example_com", vdom: "global");
+
+            Assert.IsTrue(results.All(r => r.IsSuccess && !r.IsWarning), Messages(results));
+            Assert.IsTrue(_fgt.Requests.All(r => r.Query.GetValueOrDefault("vdom") == "global"));
+
+            var import = JsonNode.Parse(_fgt.Requests.Single(r => r.Path.EndsWith("/vpn-certificate/local/import")).Body);
+            Assert.AreEqual("global", import["scope"].ToString());
+
+            var caImport = JsonNode.Parse(_fgt.Requests.Single(r => r.Path.EndsWith("/vpn-certificate/ca/import")).Body);
+            Assert.AreEqual("global", caImport["scope"].ToString());
+
+            Assert.IsTrue(_fgt.Requests.Any(r => r.Method == "DELETE" && r.Path.EndsWith($"/cmdb/certificate/local/{Previous}")));
+            Assert.IsFalse(_fgt.LocalCerts.Contains(Previous));
+        }
+
+        [TestMethod, TestCategory("FortiGate")]
+        public async Task AdminCertMultiVdomErrorIncludesGlobalHint()
+        {
+            _fgt.LocalCerts.Add(Previous);
+            _fgt.SetObject("system/global", null, new JsonObject { ["admin-server-cert"] = Previous });
+            _fgt.PutError = ("system/global", "Input value is invalid");
+            _fgt.PutErrorCode = -651;
+
+            var results = await Execute("www_example_com", vdom: "root");
+
+            var failure = results.Single(r => !r.IsSuccess);
+            StringAssert.Contains(failure.Message, "setting VDOM to 'global'");
+        }
+
+        [TestMethod, TestCategory("FortiGate")]
+        public async Task RefusesToDeployWhenCfgSaveIsRevert()
+        {
+            _fgt.LocalCerts.Add(Previous);
+            _fgt.SetObject("system/global", null, new JsonObject { ["admin-server-cert"] = Previous, ["cfg-save"] = "revert" });
+
+            var deployResults = await Execute("www_example_com");
+            var previewResults = await Execute("www_example_com", isPreviewOnly: true);
+
+            StringAssert.Contains(deployResults.Single(r => !r.IsSuccess).Message, "cfg-save");
+            StringAssert.Contains(deployResults.Single(r => !r.IsSuccess).Message, "revert");
+            StringAssert.Contains(previewResults.Single(r => !r.IsSuccess).Message, "revert");
+            Assert.IsFalse(_fgt.Requests.Any(r => r.Method == "POST" || r.Method == "PUT" || r.Method == "DELETE"));
+        }
+
+        [TestMethod, TestCategory("FortiGate")]
+        public async Task WarnsWhenCfgSaveIsManual()
+        {
+            _fgt.SetObject("system/global", null, new JsonObject { ["cfg-save"] = "manual" });
+
+            var results = await Execute("www_example_com");
+
+            Assert.IsTrue(results.All(r => r.IsSuccess), Messages(results));
+            Assert.IsTrue(results.Any(r => r.IsWarning && r.Message.Contains("manual") && r.Message.Contains("execute cfg save")));
+        }
+
+        [TestMethod, TestCategory("FortiGate")]
+        public async Task RefusesToDeployToHaSecondaryUnit()
+        {
+            _fgt.SystemStatus = new JsonObject { ["serial"] = "FGT-SEC-02", ["ha_mode"] = "active-passive" };
+            _fgt.HaPeers = new JsonArray(
+                new JsonObject { ["serial"] = "FGT-PRI-01", ["master"] = true },
+                new JsonObject { ["serial"] = "FGT-SEC-02", ["master"] = false });
+
+            var deployResults = await Execute("www_example_com");
+            var previewResults = await Execute("www_example_com", isPreviewOnly: true);
+
+            StringAssert.Contains(deployResults.Single(r => !r.IsSuccess).Message, "secondary unit in an HA cluster");
+            StringAssert.Contains(previewResults.Single(r => !r.IsSuccess).Message, "secondary unit in an HA cluster");
+            Assert.IsFalse(_fgt.Requests.Any(r => r.Method == "POST" || r.Method == "PUT" || r.Method == "DELETE"));
+        }
+
+        [TestMethod, TestCategory("FortiGate")]
+        public async Task AllowsDeploymentToHaPrimaryUnit()
+        {
+            _fgt.SystemStatus = new JsonObject { ["serial"] = "FGT-PRI-01", ["ha_mode"] = "active-passive" };
+            _fgt.HaPeers = new JsonArray(
+                new JsonObject { ["serial"] = "FGT-PRI-01", ["master"] = true },
+                new JsonObject { ["serial"] = "FGT-SEC-02", ["master"] = false });
+
+            var results = await Execute("www_example_com");
+
+            Assert.IsTrue(results.All(r => r.IsSuccess && !r.IsWarning), Messages(results));
+            Assert.AreEqual(1, _fgt.LocalCerts.Count);
+        }
+
+        [TestMethod, TestCategory("FortiGate")]
+        public void IsHaSecondaryHelperHandlesRoleAndStateVariants()
+        {
+            static JsonObject status(string serial, string haMode = "active-passive")
+                => new JsonObject { ["results"] = new JsonObject { ["serial"] = serial, ["ha_mode"] = haMode } };
+
+            static JsonObject peers(params JsonObject[] items)
+                => new JsonObject { ["results"] = new JsonArray(items.Cast<JsonNode>().ToArray()) };
+
+            Assert.IsFalse(FortiGate.IsHaSecondary(status("FG1", "standalone"), peers(new JsonObject { ["serial"] = "FG1", ["master"] = false })));
+            Assert.IsFalse(FortiGate.IsHaSecondary(status("FG1"), peers(new JsonObject { ["serial"] = "FG1", ["master"] = true })));
+            Assert.IsTrue(FortiGate.IsHaSecondary(status("FG2"), peers(new JsonObject { ["serial"] = "FG2", ["master"] = false })));
+            Assert.IsTrue(FortiGate.IsHaSecondary(status("FG2"), peers(new JsonObject { ["serial"] = "FG2", ["role"] = "slave" })));
+            Assert.IsTrue(FortiGate.IsHaSecondary(status("FG2"), peers(new JsonObject { ["serial"] = "FG2", ["state"] = "secondary" })));
+            Assert.IsTrue(FortiGate.IsHaSecondary(status("FG2"), peers(new JsonObject { ["serial"] = "FG2", ["role"] = "backup" })));
+            Assert.IsFalse(FortiGate.IsHaSecondary(status("FG1"), peers(new JsonObject { ["serial"] = "FG1", ["role"] = "primary" })));
+            Assert.IsFalse(FortiGate.IsHaSecondary(status("FG3"), peers(new JsonObject { ["serial"] = "FG2", ["master"] = false })));
+        }
+
+        [TestMethod, TestCategory("FortiGate")]
+        public async Task KeepPreviousCertRetainsMostRecentAndDeletesOlder()
+        {
+            const string older = "www_example_com_250101000000";
+            const string recent = "www_example_com_250201000000";
+            _fgt.LocalCerts.Add(older);
+            _fgt.LocalCerts.Add(recent);
+            _fgt.SetObject("firewall/vip", "web-vip", new JsonObject { ["name"] = "web-vip", ["ssl-certificate"] = List(recent) });
+
+            var preview = await Execute("www_example_com", isPreviewOnly: true, keepPreviousCert: true);
+            StringAssert.Contains(preview.Single().Message, $"delete '{older}'");
+            StringAssert.Contains(preview.Single().Message, $"keeping '{recent}'");
+
+            var results = await Execute("www_example_com", keepPreviousCert: true);
+
+            Assert.IsTrue(results.All(r => r.IsSuccess && !r.IsWarning), Messages(results));
+            Assert.IsFalse(_fgt.LocalCerts.Contains(older), "older certificate should be deleted");
+            Assert.IsTrue(_fgt.LocalCerts.Contains(recent), "most recent previous certificate should be kept");
+            Assert.AreEqual(2, _fgt.LocalCerts.Count);
+        }
+
+        [TestMethod, TestCategory("FortiGate")]
+        public async Task RetriesDeleteAfterAdminCertChange()
+        {
+            _fgt.LocalCerts.Add(Previous);
+            _fgt.SetObject("system/global", null, new JsonObject { ["admin-server-cert"] = Previous });
+            _fgt.DropNextDeleteCount = 1;
+
+            var results = await Execute("www_example_com");
+
+            Assert.IsTrue(results.All(r => r.IsSuccess && !r.IsWarning), Messages(results));
+            Assert.IsFalse(_fgt.LocalCerts.Contains(Previous), "delete retry should succeed after connection drop");
+            Assert.AreEqual(2, _fgt.Requests.Count(r => r.Method == "DELETE"));
+        }
+
+        [TestMethod, TestCategory("FortiGate")]
         public async Task ValidatesSettings()
         {
             var provider = new FortiGate();
@@ -283,9 +487,17 @@ namespace Certify.Tests.DeploymentTaskTests
 
         private static int CountOf(string text, string value) => (text.Length - text.Replace(value, "").Length) / value.Length;
 
-        private async Task<List<ActionResult>> Execute(string certName, bool isPreviewOnly = false, string token = "token123", string certificatePath = null, string vdom = null)
+        private string GetCurrentLeafSha256Colon()
         {
-            var execParams = CreateParams(_fgt.Address, certName, token, isPreviewOnly, vdom);
+            var collection = X509CertificateLoader.LoadPkcs12CollectionFromFile(_pfxPath, null);
+            var leaf = collection.First(c => c.HasPrivateKey);
+            var hex = leaf.GetCertHashString(HashAlgorithmName.SHA256).ToUpperInvariant();
+            return string.Join(":", Enumerable.Range(0, hex.Length / 2).Select(i => hex.Substring(i * 2, 2)));
+        }
+
+        private async Task<List<ActionResult>> Execute(string certName, bool isPreviewOnly = false, string token = "token123", string certificatePath = null, string vdom = null, bool keepPreviousCert = false)
+        {
+            var execParams = CreateParams(_fgt.Address, certName, token, isPreviewOnly, vdom, keepPreviousCert);
             if (certificatePath != null)
             {
                 ((ManagedCertificate)execParams.Subject).CertificatePath = certificatePath;
@@ -294,7 +506,7 @@ namespace Certify.Tests.DeploymentTaskTests
             return await new FortiGate().Execute(execParams);
         }
 
-        private DeploymentTaskExecutionParams CreateParams(string address, string certName, string token, bool isPreviewOnly, string vdom)
+        private DeploymentTaskExecutionParams CreateParams(string address, string certName, string token, bool isPreviewOnly, string vdom, bool keepPreviousCert = false)
         {
             var config = new DeploymentTaskConfig
             {
@@ -311,6 +523,11 @@ namespace Certify.Tests.DeploymentTaskTests
             if (vdom != null)
             {
                 config.Parameters.Add(new ProviderParameterSetting("vdom", vdom));
+            }
+
+            if (keepPreviousCert)
+            {
+                config.Parameters.Add(new ProviderParameterSetting("keep_previous_cert", "true"));
             }
 
             var managedCert = GetMockManagedCertificate("FortiGateTest", "1", "www.example.com", PrimaryIISRoot);
@@ -339,12 +556,19 @@ namespace Certify.Tests.DeploymentTaskTests
 
             public HashSet<string> LocalCerts { get; } = new HashSet<string>();
             public HashSet<string> FactoryCerts { get; } = new HashSet<string>();
+            public Dictionary<string, string> CertFingerprints { get; } = new Dictionary<string, string>();
+            public Dictionary<string, string> CertRanges { get; } = new Dictionary<string, string>();
             public List<string> CaCerts { get; } = new List<string>();
+
+            public JsonObject SystemStatus { get; set; }
+            public JsonArray HaPeers { get; set; }
+            public int DropNextDeleteCount { get; set; }
 
             public string ImportError { get; set; }
             public string CaError { get; set; }
             public bool CaAlreadyExists { get; set; }
             public (string Object, string Error)? PutError { get; set; }
+            public int PutErrorCode { get; set; } = -37;
             public bool ReturnHtml { get; set; }
 
             public FakeFortiGate(string token)
@@ -377,8 +601,28 @@ namespace Certify.Tests.DeploymentTaskTests
                 {
                     case ("GET", "monitor/system/available-certificates"):
                         var certs = LocalCerts.Select(c => (c, "user")).Concat(FactoryCerts.Select(c => (c, "factory")))
-                            .Select(c => (JsonNode)new JsonObject { ["name"] = c.Item1, ["source"] = c.Item2, ["q_type"] = CertificateQType, ["type"] = "local-cer" });
+                            .Select(c =>
+                            {
+                                var item = new JsonObject { ["name"] = c.Item1, ["source"] = c.Item2, ["q_type"] = CertificateQType, ["type"] = "local-cer" };
+                                if (CertFingerprints.TryGetValue(c.Item1, out var fp))
+                                {
+                                    item["fingerprint"] = fp;
+                                }
+
+                                if (CertRanges.TryGetValue(c.Item1, out var range))
+                                {
+                                    item["range"] = range;
+                                }
+
+                                return (JsonNode)item;
+                            });
                         return Success(new JsonArray(certs.ToArray()));
+
+                    case ("GET", "monitor/system/status"):
+                        return SystemStatus != null ? Success(SystemStatus.DeepClone()) : Error(404, -3, "Not configured");
+
+                    case ("GET", "monitor/system/ha-peer"):
+                        return HaPeers != null ? Success(HaPeers.DeepClone()) : Error(404, -3, "Not configured");
 
                     case ("GET", "monitor/system/object/usage"):
                         Assert.AreEqual($"[{CertificateQType}]", r.Query["qtypes"]);
@@ -427,8 +671,16 @@ namespace Certify.Tests.DeploymentTaskTests
                         CaCerts.Add(content);
                         return Success(new JsonObject { ["mkey"] = $"CA_Cert_{CaCerts.Count}" });
 
-                    case ("DELETE", var p) when p.StartsWith("cmdb/vpn.certificate/local/"):
-                        var deleting = p["cmdb/vpn.certificate/local/".Length..];
+                    case ("DELETE", var p) when p.StartsWith("cmdb/vpn.certificate/local/") || p.StartsWith("cmdb/certificate/local/"):
+                        if (DropNextDeleteCount > 0)
+                        {
+                            DropNextDeleteCount--;
+                            return null;
+                        }
+
+                        var deleting = p.StartsWith("cmdb/vpn.certificate/local/")
+                            ? p["cmdb/vpn.certificate/local/".Length..]
+                            : p["cmdb/certificate/local/".Length..];
                         if (UsesOf(deleting).Any())
                         {
                             return Error(500, -23, "The entry is used by other entries.");
@@ -454,7 +706,7 @@ namespace Certify.Tests.DeploymentTaskTests
                         {
                             if (PutError is { } error && error.Object == $"{key.Item1}{(key.Item2 != null ? "/" + key.Item2 : "")}")
                             {
-                                return Error(500, -37, error.Error);
+                                return Error(500, PutErrorCode, error.Error);
                             }
 
                             foreach (var property in body.AsObject().ToList())
