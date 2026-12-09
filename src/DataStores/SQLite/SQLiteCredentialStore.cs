@@ -38,9 +38,12 @@ namespace Certify.Datastore.SQLite
         {
             _log = log;
 
-            base.Init(connectionString, log, performBackup: false);
+            if (!base.Init(connectionString, log, performBackup: false))
+            {
+                return false;
+            }
 
-            MigrateLegacyDB().Wait(); ;
+            MigrateLegacyDB().Wait();
 
             return true;
         }
@@ -170,9 +173,16 @@ namespace Certify.Datastore.SQLite
         {
             var path = GetDbPath();
 
-            if (File.Exists(path))
+            if (!File.Exists(path))
             {
-                var credentials = new List<StoredCredential>();
+                return new List<StoredCredential>();
+            }
+
+            var credentials = new List<StoredCredential>();
+
+            await ExecuteWithLockAndRetryAsync(async () =>
+            {
+                credentials.Clear();
 
                 using (var db = new SqliteConnection($"Data Source={path}"))
                 {
@@ -222,13 +232,9 @@ namespace Certify.Datastore.SQLite
 
                     db.Close();
                 }
+            });
 
-                return credentials;
-            }
-            else
-            {
-                return new List<StoredCredential>();
-            }
+            return credentials;
         }
 
         public async Task<StoredCredential> GetCredential(string storageKey)
@@ -249,28 +255,34 @@ namespace Certify.Datastore.SQLite
 
             var path = GetDbPath();
 
-            //load protected string from db
+            // load protected string from db
             if (File.Exists(path))
             {
-                using (var db = new SqliteConnection($"Data Source={path}"))
-                using (var cmd = new SqliteCommand("SELECT config, itemvalue FROM manageditem WHERE id=@id and itemtype=@itemtype", db))
+                await ExecuteWithLockAndRetryAsync(async () =>
                 {
-                    cmd.Parameters.Add(new SqliteParameter("@id", storageKey));
-                    cmd.Parameters.Add(new SqliteParameter("@itemtype", _itemType));
+                    itemExists = false;
+                    protectedString = null;
 
-                    db.Open();
-                    using (var reader = await cmd.ExecuteReaderAsync())
+                    using (var db = new SqliteConnection($"Data Source={path}"))
+                    using (var cmd = new SqliteCommand("SELECT config, itemvalue FROM manageditem WHERE id=@id and itemtype=@itemtype", db))
                     {
-                        if (await reader.ReadAsync())
-                        {
-                            itemExists = true;
-                            var storedCredential = JsonConvert.DeserializeObject<StoredCredential>((string)reader["config"]);
-                            protectedString = (string)reader["itemvalue"];
-                        }
-                    }
+                        cmd.Parameters.Add(new SqliteParameter("@id", storageKey));
+                        cmd.Parameters.Add(new SqliteParameter("@itemtype", _itemType));
 
-                    db.Close();
-                }
+                        await db.OpenAsync();
+                        using (var reader = await cmd.ExecuteReaderAsync())
+                        {
+                            if (await reader.ReadAsync())
+                            {
+                                itemExists = true;
+                                _ = JsonConvert.DeserializeObject<StoredCredential>((string)reader["config"]);
+                                protectedString = (string)reader["itemvalue"];
+                            }
+                        }
+
+                        db.Close();
+                    }
+                });
             }
 
             if (!itemExists)

@@ -233,9 +233,7 @@ namespace Certify.Datastore.SQLite
 
             try
             {
-                using var dbLock = await _dbMutex.Acquire().ConfigureAwait(false);
-
-                await _retryPolicy.ExecuteAsync(async () =>
+                await ExecuteWithLockAndRetryAsync(async () =>
                 {
                     // a retry starts again, so drop anything read by a failed attempt
                     items.Clear();

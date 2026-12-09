@@ -66,13 +66,16 @@ namespace Certify.Datastore.SQLite
             Debug.WriteLine($"StoreSettings[SQLite] took {watch.ElapsedMilliseconds}ms for {list.Count()} records");
         }
 
-        public async Task DeleteAll()
+        public Task DeleteAll()
         {
-            var items = await Find(ManagedCertificateFilter.ALL);
-            foreach (var item in items)
+            return Write(async (db, tran) =>
             {
-                await Delete(item);
-            }
+                using (var cmd = new SqliteCommand("DELETE FROM manageditem WHERE itemtype=@itemtype", db, tran))
+                {
+                    cmd.Parameters.Add(new SqliteParameter("@itemtype", _itemType));
+                    await cmd.ExecuteNonQueryAsync();
+                }
+            });
         }
 
         public static (string sql, List<SqliteParameter> queryParameters) BuildQuery(ManagedCertificateFilter filter, bool countMode)
@@ -203,22 +206,19 @@ namespace Certify.Datastore.SQLite
             {
                 var (sql, queryParameters) = BuildQuery(filter, countMode: true);
 
-                using (await _dbMutex.Acquire().ConfigureAwait(false))
+                await ExecuteWithLockAndRetryAsync(async () =>
                 {
-                    await _retryPolicy.ExecuteAsync(async () =>
+                    using (var db = new SqliteConnection(_connectionString))
+                    using (var cmd = new SqliteCommand(sql, db))
                     {
-                        using (var db = new SqliteConnection(_connectionString))
-                        using (var cmd = new SqliteCommand(sql, db))
-                        {
-                            cmd.Parameters.AddRange(queryParameters.ToArray());
+                        cmd.Parameters.AddRange(queryParameters.Select(p => new SqliteParameter(p.ParameterName, p.Value)).ToArray());
 
-                            await db.OpenAsync();
-                            count = (long)await cmd.ExecuteScalarAsync();
+                        await db.OpenAsync();
+                        count = (long)await cmd.ExecuteScalarAsync();
 
-                            db.Close();
-                        }
-                    });
-                }
+                        db.Close();
+                    }
+                });
             }
 
             Debug.WriteLine($"CountAll[SQLite] took {watch.ElapsedMilliseconds}ms for {count} records");
@@ -245,47 +245,47 @@ namespace Certify.Datastore.SQLite
                     sql += $" LIMIT {filter.MaxResults}";
                 }
 
-                using (await _dbMutex.Acquire().ConfigureAwait(false))
+                await ExecuteWithLockAndRetryAsync(async () =>
                 {
-                    await _retryPolicy.ExecuteAsync(async () =>
+                    // A retry starts again, so drop anything accumulated by a failed attempt to avoid returning duplicates.
+                    managedCertificates.Clear();
+
+                    using (var db = new SqliteConnection(_connectionString))
+                    using (var cmd = new SqliteCommand(sql, db))
                     {
-                        using (var db = new SqliteConnection(_connectionString))
-                        using (var cmd = new SqliteCommand(sql, db))
+                        cmd.Parameters.AddRange(queryParameters.Select(p => new SqliteParameter(p.ParameterName, p.Value)).ToArray());
+
+                        await db.OpenAsync();
+
+                        using (var reader = await cmd.ExecuteReaderAsync())
                         {
-                            cmd.Parameters.AddRange(queryParameters.ToArray());
-
-                            await db.OpenAsync();
-
-                            using (var reader = await cmd.ExecuteReaderAsync())
+                            while (await reader.ReadAsync())
                             {
-                                while (await reader.ReadAsync())
+                                var itemId = (string)reader["id"];
+
+                                var managedCertificate = JsonConvert.DeserializeObject<ManagedCertificate>((string)reader["config"]);
+
+                                // in some cases users may have previously manipulated the id, causing
+                                // duplicates. Correct the ID here (database Id is unique):
+                                if (managedCertificate.Id != itemId)
                                 {
-                                    var itemId = (string)reader["id"];
-
-                                    var managedCertificate = JsonConvert.DeserializeObject<ManagedCertificate>((string)reader["config"]);
-
-                                    // in some cases users may have previously manipulated the id, causing
-                                    // duplicates. Correct the ID here (database Id is unique):
-                                    if (managedCertificate.Id != itemId)
-                                    {
-                                        managedCertificate.Id = itemId;
-                                        Debug.WriteLine("LoadSettings: Corrected managed site id: " + managedCertificate.Name);
-                                    }
-
-                                    managedCertificates.Add(managedCertificate);
+                                    managedCertificate.Id = itemId;
+                                    Debug.WriteLine("LoadSettings: Corrected managed site id: " + managedCertificate.Name);
                                 }
 
-                                reader.Close();
+                                managedCertificates.Add(managedCertificate);
                             }
 
-                            db.Close();
+                            reader.Close();
                         }
-                    });
 
-                    foreach (var site in managedCertificates)
-                    {
-                        site.IsChanged = false;
+                        db.Close();
                     }
+                });
+
+                foreach (var site in managedCertificates)
+                {
+                    site.IsChanged = false;
                 }
             }
 
@@ -352,8 +352,10 @@ namespace Certify.Datastore.SQLite
         {
             ManagedCertificate managedCertificate = null;
 
-            await _retryPolicy.ExecuteAsync(async () =>
+            await ExecuteWithLockAndRetryAsync(async () =>
             {
+                managedCertificate = null;
+
                 using (var db = new SqliteConnection(_connectionString))
                 using (var cmd = new SqliteCommand("SELECT config FROM manageditem WHERE id=@id and itemtype=@itemtype", db))
                 {

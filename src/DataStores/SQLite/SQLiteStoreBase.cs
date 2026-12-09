@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -26,7 +27,35 @@ namespace Certify.Datastore.SQLite
     public class SQLiteStoreBase
     {
         public const string ITEMMANAGERCONFIG = "manageditems";
-        private protected static readonly DbMutex _dbMutex = new DbMutex();
+        private static readonly ConcurrentDictionary<string, DbMutex> _dbMutexes = new(StringComparer.OrdinalIgnoreCase);
+
+        private protected DbMutex GetDbMutex()
+        {
+            var key = string.IsNullOrWhiteSpace(_dbPath) ? ITEMMANAGERCONFIG : Path.GetFullPath(_dbPath);
+            return _dbMutexes.GetOrAdd(key, _ => new DbMutex());
+        }
+
+        /// <summary>
+        /// Execute a database operation under this database file's mutex, retrying transient failures outside the lock
+        /// so retry backoff does not starve other operations on the same file.
+        /// </summary>
+        protected Task ExecuteWithLockAndRetryAsync(Func<Task> operation)
+        {
+            if (_retryPolicy == null)
+            {
+                return ExecuteLockedAsync(operation);
+            }
+
+            return _retryPolicy.ExecuteAsync(() => ExecuteLockedAsync(operation));
+        }
+
+        private async Task ExecuteLockedAsync(Func<Task> operation)
+        {
+            using (await GetDbMutex().Acquire().ConfigureAwait(false))
+            {
+                await operation().ConfigureAwait(false);
+            }
+        }
 
         protected string _storageSubFolder = ""; //if specified will be appended to AppData path as subfolder to load/save to
 
@@ -77,8 +106,8 @@ namespace Certify.Datastore.SQLite
 
             _retryPolicy = Policy
                 .Handle<SqliteException>()
-                .Or<ArgumentException>()
                 .Or<InvalidOperationException>()
+                .Or<TimeoutException>()
                 .WaitAndRetryAsync(3, i => TimeSpan.FromSeconds(1), onRetry: (exception, retryCount, context) =>
                 {
                     _log?.Warning($"Retrying DB operation..{retryCount} {exception}");
@@ -138,39 +167,39 @@ namespace Certify.Datastore.SQLite
             return Task.FromResult(_initialised);
         }
 
-        public Task PerformMaintenance()
+        public async Task PerformMaintenance()
         {
             try
             {
-                PerformDBBackup();
-
-                using (var db = new SqliteConnection(_connectionString))
+                await ExecuteWithLockAndRetryAsync(async () =>
                 {
-                    db.Open();
+                    PerformDBBackup();
 
-                    using (var walCmd = db.CreateCommand())
+                    using (var db = new SqliteConnection(_connectionString))
                     {
-                        // checkpoint (commit transaction log to main db file) and truncate log to reduce size
-                        // then run VACUUM to defragment db and reduce size
+                        await db.OpenAsync();
 
-                        walCmd.CommandText =
-                            @"
-                        PRAGMA wal_checkpoint(TRUNCATE);
-                        VACUUM;
-                        ";
+                        using (var walCmd = db.CreateCommand())
+                        {
+                            // checkpoint (commit transaction log to main db file) and truncate log to reduce size
+                            // then run VACUUM to defragment db and reduce size
+                            walCmd.CommandText =
+                                @"
+                            PRAGMA wal_checkpoint(TRUNCATE);
+                            VACUUM;
+                            ";
 
-                        walCmd.ExecuteNonQuery();
+                            await walCmd.ExecuteNonQueryAsync();
+                        }
+
+                        db.Close();
                     }
-
-                    db.Close();
-                }
+                });
             }
             catch (Exception exp)
             {
                 _log?.Error("An error occurred during database maintenance. Check storage free space and disk IO. " + exp);
             }
-
-            return Task.CompletedTask;
         }
 
         private void EnableDBWriteAheadLogging()
@@ -198,6 +227,10 @@ namespace Certify.Datastore.SQLite
                 if (exp.SqliteErrorCode == 8)
                 {
                     _log?.Error($"Encountered a read only database. A backup of the original database was recently performed to {_dbPath}.bak, you should revert to this backup.");
+                }
+                else
+                {
+                    _log?.Warning($"Failed to enable WAL journal mode for {_dbPath}: {exp.Message}");
                 }
             }
         }
@@ -281,24 +314,21 @@ namespace Certify.Datastore.SQLite
         /// <summary>
         /// Run a write as one transaction, serialised with the store's other operations and retried on transient failures.
         /// </summary>
-        protected async Task Write(Func<SqliteConnection, SqliteTransaction, Task> write)
+        protected Task Write(Func<SqliteConnection, SqliteTransaction, Task> write)
         {
-            using (await _dbMutex.Acquire().ConfigureAwait(false))
+            return ExecuteWithLockAndRetryAsync(async () =>
             {
-                await _retryPolicy.ExecuteAsync(async () =>
+                using (var db = new SqliteConnection(_connectionString))
                 {
-                    using (var db = new SqliteConnection(_connectionString))
-                    {
-                        await db.OpenAsync();
+                    await db.OpenAsync();
 
-                        using (var tran = db.BeginTransaction())
-                        {
-                            await write(db, tran);
-                            tran.Commit();
-                        }
+                    using (var tran = db.BeginTransaction())
+                    {
+                        await write(db, tran);
+                        tran.Commit();
                     }
-                });
-            }
+                }
+            });
         }
 
         /// <summary>
@@ -453,13 +483,17 @@ namespace Certify.Datastore.SQLite
                     throw;
                 }
 
+                catch (SqliteException exp) when (exp.Message.IndexOf("no such table", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    _log?.Warning($"Managed items table missing during schema upgrade, creating schema: {exp.Message}");
+                    await CreateManagedItemsSchema();
+
+                    return true;
+                }
                 catch (Exception exp)
                 {
                     _log?.Error(exp, "Error during schema upgrade");
-                    // error checking for upgrade, ensure table exists
-                    await CreateManagedItemsSchema();
-
-                    return false;
+                    throw;
                 }
             }
 
@@ -511,7 +545,7 @@ namespace Certify.Datastore.SQLite
                 using (var db = new SqliteConnection(_connectionString))
                 {
                     await db.OpenAsync();
-                    using (var cmd = new SqliteCommand("CREATE TABLE manageditem (id TEXT NOT NULL UNIQUE PRIMARY KEY, itemtype TEXT NOT NULL, config TEXT NOT NULL, itemvalue TEXT NULL)", db))
+                    using (var cmd = new SqliteCommand("CREATE TABLE IF NOT EXISTS manageditem (id TEXT NOT NULL UNIQUE PRIMARY KEY, itemtype TEXT NOT NULL, config TEXT NOT NULL, itemvalue TEXT NULL)", db))
                     {
                         await cmd.ExecuteNonQueryAsync();
                     }
