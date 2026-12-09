@@ -67,6 +67,7 @@ namespace Certify.Tests.DeploymentTaskTests
             Assert.IsFalse(addIntermediate.Body.Contains("PRIVATE KEY"));
 
             Assert.IsTrue(_lm.Requests.IndexOf(addIntermediate) < _lm.Requests.IndexOf(addCert), "intermediate is added before the certificate changes");
+            Assert.IsFalse(_lm.Requests.Any(r => r.Path == "/access/listvs" || r.Path == "/access/modvs"), "Virtual Services are left alone unless a setting asks for them");
             Assert.IsTrue(_lm.Requests.All(r => r.Header("Authorization") == "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("admin:secret"))));
 
             // a second deployment does not add the intermediate again
@@ -156,6 +157,103 @@ namespace Certify.Tests.DeploymentTaskTests
             Assert.IsFalse(_lm.Requests.Any(r => r.Path == "/access/addintermediate" || r.Path == "/access/readintermediate"));
         }
 
+        [TestMethod, TestCategory("KempLoadMaster")]
+        public async Task ReassignsCertificateOnVirtualServicesUsingIt()
+        {
+            _lm.Certs.Add("www.example.com");
+            _lm.Certs.Add("other");
+            _lm.AddVirtualService("Web", "other", "www.example.com");
+            _lm.AddVirtualService(null, "www.example.com");
+            _lm.AddVirtualService("Other", "other");
+
+            var results = await Execute("www.example.com", reassign: true);
+
+            Assert.IsTrue(results.All(r => r.IsSuccess), string.Join("; ", results.Select(r => r.Message)));
+            Assert.IsTrue(results.Any(r => r.Message.Contains("reassigned on Virtual Service 'Web' (10.0.0.1:443)")));
+            Assert.IsTrue(results.Any(r => r.Message.Contains("reassigned on Virtual Service 10.0.0.2:443")));
+
+            var changes = _lm.Requests.Where(r => r.Path == "/access/modvs").Select(r => $"{r.Query["vs"]}={r.Query["CertFile"]}").ToList();
+            CollectionAssert.AreEqual(new[] { "1=other", "1=other www.example.com", "2=", "2=www.example.com" }, changes);
+            Assert.IsTrue(_lm.Requests.FindIndex(r => r.Path == "/access/modvs") > _lm.Requests.FindIndex(r => r.Path == "/access/addcert"), "the certificate is replaced before it is reassigned");
+        }
+
+        [TestMethod, TestCategory("KempLoadMaster")]
+        public async Task NewCertificateIsNotReassigned()
+        {
+            _lm.AddVirtualService("Other", "other");
+
+            var results = await Execute("new.example.com", reassign: true);
+
+            Assert.IsTrue(results.All(r => r.IsSuccess));
+            Assert.IsFalse(_lm.Requests.Any(r => r.Path == "/access/listvs" || r.Path == "/access/modvs"));
+        }
+
+        [TestMethod, TestCategory("KempLoadMaster")]
+        public async Task PreviewReportsVirtualServicesToReassign()
+        {
+            _lm.Certs.Add("www.example.com");
+            _lm.AddVirtualService("Web", "www.example.com");
+            _lm.AddVirtualService("Web", "www.example.com");
+            _lm.AddVirtualService("Mail", "other");
+
+            var results = await Execute("www.example.com", isPreviewOnly: true, reassign: true);
+
+            Assert.IsTrue(results.All(r => r.IsSuccess));
+            StringAssert.Contains(results.Single().Message, "Would unassign and reassign it on Virtual Services 'Web' (10.0.0.1:443), 'Web' (10.0.0.2:443).");
+            Assert.IsFalse(_lm.Requests.Any(r => r.Method == "POST" || r.Path == "/access/modvs"));
+        }
+
+        [TestMethod, TestCategory("KempLoadMaster")]
+        public async Task ReportsVirtualServicesCannotBeListed()
+        {
+            _lm.Certs.Add("www.example.com");
+            _lm.ListVsError = "Command not permitted";
+
+            var results = await Execute("www.example.com", reassign: true);
+
+            var failure = results.Single(r => !r.IsSuccess);
+            StringAssert.Contains(failure.Message, "could not list the Virtual Services");
+            StringAssert.Contains(failure.Message, "Command not permitted");
+            Assert.IsTrue(_lm.Requests.Any(r => r.Path == "/access/addcert"));
+        }
+
+        [TestMethod, TestCategory("KempLoadMaster")]
+        public async Task ReportsCertificateLeftUnassigned()
+        {
+            _lm.Certs.Add("www.example.com");
+            _lm.AddVirtualService("Web", "www.example.com");
+            _lm.AddVirtualService("Mail", "www.example.com");
+            _lm.ModVsError = r => r.Query["vs"] == "1" && r.Query["CertFile"] != "" ? "Invalid certificate list" : null;
+
+            var results = await Execute("www.example.com", reassign: true);
+
+            var failure = results.Single(r => !r.IsSuccess);
+            StringAssert.Contains(failure.Message, "was unassigned from Virtual Service 'Web' (10.0.0.1:443) and could not be reassigned: Invalid certificate list.");
+            Assert.AreEqual(3, _lm.Requests.Count(r => r.Path == "/access/modvs" && r.Query["vs"] == "1"), "reassigning is tried twice");
+            Assert.IsTrue(results.Any(r => r.IsSuccess && r.Message.Contains("reassigned on Virtual Service 'Mail' (10.0.0.2:443)")), "the other Virtual Services are still updated");
+        }
+
+        [TestMethod, TestCategory("KempLoadMaster")]
+        public async Task CancellingFinishesReassigningTheCurrentVirtualService()
+        {
+            _lm.Certs.Add("www.example.com");
+            _lm.AddVirtualService("Web", "www.example.com");
+            _lm.AddVirtualService("Mail", "www.example.com");
+
+            // cancelled as the first Virtual Service has its certificate unassigned
+            using var cancellation = new CancellationTokenSource();
+            _lm.ModVsError = r =>
+            {
+                cancellation.Cancel();
+                return null;
+            };
+
+            await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => Execute("www.example.com", reassign: true, cancellationToken: cancellation.Token));
+
+            var changes = _lm.Requests.Where(r => r.Path == "/access/modvs").Select(r => $"{r.Query["vs"]}={r.Query["CertFile"]}").ToList();
+            CollectionAssert.AreEqual(new[] { "1=", "1=www.example.com" }, changes, "the certificate is reassigned, and the next Virtual Service is not started");
+        }
+
         // a LoadMaster holding an intermediate certificate it cannot read answers listintermediate with the openssl error and its own headers in the body
         private const string UnreadableIntermediateOutput = "unable to load certificate\n140023973144384:error:0909006C:PEM routines:get_name:no start line:crypto/pem/pem_lib.c:745:Expecting: TRUSTED CERTIFICATE\n";
 
@@ -180,6 +278,15 @@ namespace Certify.Tests.DeploymentTaskTests
 
             Assert.AreEqual(_intermediateName, _lm.Requests.Single(r => r.Path == "/access/addintermediate").Query["cert"]);
             Assert.AreEqual("1", _lm.Requests.Single(r => r.Path == "/access/addcert").Query["replace"]);
+
+            // while the list is unavailable the intermediate is found by its name, so it is not added again and there is nothing to warn about
+            _lm.Requests.Clear();
+            results = await Execute("www.example.com");
+
+            Assert.IsTrue(results.All(r => r.IsSuccess && !r.IsWarning), string.Join("; ", results.Select(r => r.Message)));
+            Assert.IsTrue(results.Any(r => r.Message.Contains("could not list the intermediate certificates") && r.Message.Contains("found those in the certificate chain by name") && r.Message.Contains("cannot read cert")));
+            Assert.AreEqual(_intermediateName, _lm.Requests.Single(r => r.Path == "/access/readintermediate").Query["cert"]);
+            Assert.IsFalse(_lm.Requests.Any(r => r.Path == "/access/addintermediate"));
         }
 
         [TestMethod, TestCategory("KempLoadMaster")]
@@ -304,9 +411,14 @@ namespace Certify.Tests.DeploymentTaskTests
 
         private static Dictionary<string, string> ApiKeyCredentials(string apiKey) => new Dictionary<string, string> { { "api_key", apiKey }, { "username", "" }, { "password", "" } };
 
-        private async Task<List<ActionResult>> Execute(string certName, bool isPreviewOnly = false, Dictionary<string, string> credentials = null, string certificatePath = null)
+        private async Task<List<ActionResult>> Execute(string certName, bool isPreviewOnly = false, Dictionary<string, string> credentials = null, string certificatePath = null, bool reassign = false, CancellationToken cancellationToken = default)
         {
-            var execParams = CreateParams(_lm.Address, certName, credentials ?? UserCredentials("secret"), isPreviewOnly);
+            var execParams = CreateParams(_lm.Address, certName, credentials ?? UserCredentials("secret"), isPreviewOnly, cancellationToken);
+            if (reassign)
+            {
+                execParams.Settings.Parameters.Add(new ProviderParameterSetting("reassign_virtual_services", "true"));
+            }
+
             if (certificatePath != null)
             {
                 ((ManagedCertificate)execParams.Subject).CertificatePath = certificatePath;
@@ -315,7 +427,7 @@ namespace Certify.Tests.DeploymentTaskTests
             return await new KempLoadMaster().Execute(execParams);
         }
 
-        private DeploymentTaskExecutionParams CreateParams(string address, string certName, Dictionary<string, string> credentials, bool isPreviewOnly)
+        private DeploymentTaskExecutionParams CreateParams(string address, string certName, Dictionary<string, string> credentials, bool isPreviewOnly, CancellationToken cancellationToken = default)
         {
             var config = new DeploymentTaskConfig
             {
@@ -332,13 +444,13 @@ namespace Certify.Tests.DeploymentTaskTests
             var managedCert = GetMockManagedCertificate("KempTest", "1", "www.example.com", PrimaryIISRoot);
             managedCert.CertificatePath = _pfxPath;
 
-            return new DeploymentTaskExecutionParams(_log, null, managedCert, config, credentials, isPreviewOnly, KempLoadMaster.Definition, new DeploymentContext(), CancellationToken.None);
+            return new DeploymentTaskExecutionParams(_log, null, managedCert, config, credentials, isPreviewOnly, KempLoadMaster.Definition, new DeploymentContext(), cancellationToken);
         }
 
         private static int CountOf(string text, string value) => (text.Length - text.Replace(value, "").Length) / value.Length;
 
         /// <summary>
-        /// Stand-in for the LoadMaster RESTful API: listcert, listintermediate, addcert and addintermediate with basic authentication or an API key
+        /// Stand-in for the LoadMaster RESTful API: listcert, listintermediate, addcert, addintermediate, listvs and modvs with basic authentication or an API key
         /// </summary>
         private sealed class FakeLoadMaster : IDisposable
         {
@@ -354,6 +466,17 @@ namespace Certify.Tests.DeploymentTaskTests
             public string AddIntermediateError { get; set; }
             public string ListIntermediateResponse { get; set; }
             public bool ReturnHtml { get; set; }
+            public List<FakeVirtualService> VirtualServices { get; } = new List<FakeVirtualService>();
+            public string ListVsError { get; set; }
+            public Func<FakeHttpRequest, string> ModVsError { get; set; }
+
+            public FakeVirtualService AddVirtualService(string nickName, params string[] certFiles)
+            {
+                var index = VirtualServices.Count + 1;
+                var vs = new FakeVirtualService { Index = index.ToString(), Address = $"10.0.0.{index}", NickName = nickName, CertFiles = certFiles.ToList() };
+                VirtualServices.Add(vs);
+                return vs;
+            }
 
             public FakeLoadMaster(string username, string password, string apiKey)
             {
@@ -404,6 +527,22 @@ namespace Certify.Tests.DeploymentTaskTests
 
                         Intermediates[r.Query["cert"]] = r.Body;
                         return Ok("Intermediate Certificate Successfully Installed");
+                    case "/access/listvs":
+                        return ListVsError != null ? Fail(ListVsError) : Ok("<Data>" + string.Concat(VirtualServices.Select(vs => $"<VS>{vs.Xml}</VS>")) + "</Data>");
+                    case "/access/modvs":
+                        var target = VirtualServices.SingleOrDefault(vs => vs.Index == r.Query["vs"]);
+                        if (target == null)
+                        {
+                            return Fail("Unknown VS");
+                        }
+
+                        if (ModVsError?.Invoke(r) is string modVsError)
+                        {
+                            return Fail(modVsError);
+                        }
+
+                        target.CertFiles = r.Query["CertFile"].Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
+                        return Ok($"<Data>{target.Xml}</Data>");
                     default:
                         return Fail("Unknown command");
                 }
@@ -416,6 +555,18 @@ namespace Certify.Tests.DeploymentTaskTests
             private static FakeHttpResponse Fail(string error) => new FakeHttpResponse(422, "text/xml", $"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n<Response stat=\"422\" code=\"fail\">\n<Error>{error}</Error>\n</Response>");
 
             public void Dispose() => _server.Dispose();
+        }
+
+        private sealed class FakeVirtualService
+        {
+            public string Index { get; set; }
+            public string Address { get; set; }
+            public string NickName { get; set; }
+            public List<string> CertFiles { get; set; }
+
+            public string Xml => $"<Status>Up</Status><Index>{Index}</Index><VSAddress>{Address}</VSAddress><VSPort>443</VSPort><Layer>7</Layer>"
+                + (NickName != null ? $"<NickName>{NickName}</NickName>" : "") + "<Enable>Y</Enable>"
+                + $"<CertFile>{string.Join(" ", CertFiles)}</CertFile><Protocol>tcp</Protocol><MasterVSID>0</MasterVSID>";
         }
     }
 }

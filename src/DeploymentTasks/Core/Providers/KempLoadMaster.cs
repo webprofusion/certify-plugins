@@ -20,6 +20,7 @@ namespace Certify.Providers.DeploymentTasks
     /// Deploys a certificate to a Progress Kemp LoadMaster using the LoadMaster RESTful API (/access).
     /// The certificate is added (or replaced in place, keeping Virtual Service assignments) under a fixed name,
     /// and any intermediate certificates missing from the LoadMaster's intermediate store are added first.
+    /// Optionally the certificate is then unassigned and reassigned on the Virtual Services using it.
     /// </summary>
     public class KempLoadMaster : IDeploymentTaskProvider
     {
@@ -49,11 +50,12 @@ namespace Certify.Providers.DeploymentTasks
                 SupportedContexts = DeploymentContextType.ExternalCredential,
                 ExternalCredentialType = CredentialTypes.KempLoadMaster,
                 RequiresManagementHub = true,
-                Description = "Add or replace a named SSL certificate on a Progress Kemp LoadMaster using its API. Virtual Services using the certificate pick up the new one automatically.",
+                Description = "Add or replace a named SSL certificate on a Progress Kemp LoadMaster using its API. Virtual Services using the certificate keep using it.",
                 ProviderParameters = new List<ProviderParameter>
                 {
                     new ProviderParameter{ Key="lm_address", Name="LoadMaster Address", IsRequired=true, IsCredential=false, Type= OptionType.String, Description="Management address, e.g. https://192.168.1.10 or https://lm.example.com:8443" },
                     new ProviderParameter{ Key="cert_name", Name="Certificate Name", IsRequired=true, IsCredential=false, Type= OptionType.String, Description="Name of the certificate on the LoadMaster, e.g. www.example.com. An existing certificate with this name is replaced." },
+                    new ProviderParameter{ Key="reassign_virtual_services", Name="Reassign After Replacing", IsRequired=false, IsCredential=false, Type= OptionType.Boolean, Value="false", Description="After replacing the certificate, unassign and reassign it on each Virtual Service using it. Enable this if Virtual Services keep serving the previous certificate after a renewal." },
                     new ProviderParameter{ Key="allow_invalid_tls", Name="Allow Untrusted LoadMaster Certificate", IsRequired=false, IsCredential=false, Type= OptionType.Boolean, Value="false", Description="Connect even if the LoadMaster management certificate is not trusted (e.g. the default self-signed certificate)." },
                 }
             };
@@ -108,6 +110,7 @@ namespace Certify.Providers.DeploymentTasks
 
         /// <summary>
         /// Sign in, compare the certificate and its intermediates with what the LoadMaster has, then (if applying) add or replace them
+        /// and reassign the certificate on its Virtual Services if the settings ask for that
         /// </summary>
         private static async Task<List<ActionResult>> Deploy(DeploymentTaskExecutionParams execParams, bool apply)
         {
@@ -147,7 +150,9 @@ namespace Certify.Providers.DeploymentTasks
                 log?.Debug("{Prefix}: signing in using {SignIn:l}", LogPrefix, signIn.Description);
                 var existingCerts = await client.ListNames("listcert", cancellationToken);
 
-                // the list only avoids adding intermediates again, so the certificate is still deployed if the LoadMaster cannot provide it
+                // the list only avoids adding intermediates again, so the certificate is still deployed if the LoadMaster cannot provide it.
+                // Some LoadMaster versions cannot list the store while it holds an intermediate with an ECDSA key, so each intermediate is then
+                // looked for under the name this task gives it. That is only a warning if one is not found, as it could be stored under another name.
                 var existingIntermediates = new List<string>();
                 try
                 {
@@ -155,9 +160,26 @@ namespace Certify.Providers.DeploymentTasks
                 }
                 catch (LoadMasterApiException exp)
                 {
-                    var msg = $"Kemp LoadMaster: could not list the intermediate certificates on the LoadMaster, so those in the certificate chain will be added without checking if they exist: {exp.Message}";
-                    log?.Warning(msg);
-                    results.Add(new ActionResult(msg, true) { IsWarning = true });
+                    foreach (var intermediate in intermediates)
+                    {
+                        if (string.Equals(await client.ReadIntermediateThumbprint(intermediate.Name, cancellationToken), intermediate.Thumbprint, StringComparison.OrdinalIgnoreCase))
+                        {
+                            existingIntermediates.Add(intermediate.Name);
+                        }
+                    }
+
+                    if (existingIntermediates.Count == intermediates.Count)
+                    {
+                        var msg = $"Kemp LoadMaster: could not list the intermediate certificates on the LoadMaster, but found those in the certificate chain by name: {exp.Message}";
+                        log?.Information(msg);
+                        results.Add(new ActionResult(msg, true));
+                    }
+                    else
+                    {
+                        var msg = $"Kemp LoadMaster: could not list the intermediate certificates on the LoadMaster, so those in the certificate chain are only checked for under the names this task gives them: {exp.Message}";
+                        log?.Warning(msg);
+                        results.Add(new ActionResult(msg, true) { IsWarning = true });
+                    }
                 }
 
                 var replace = existingCerts.Contains(settings.CertName, StringComparer.OrdinalIgnoreCase);
@@ -174,9 +196,29 @@ namespace Certify.Providers.DeploymentTasks
                     }
 
                     var thumbprint = await client.ReadIntermediateThumbprint(name, cancellationToken);
-                    if (missingIntermediates.RemoveAll(i => i.Thumbprint == thumbprint) > 0)
+                    if (missingIntermediates.RemoveAll(i => string.Equals(i.Thumbprint, thumbprint, StringComparison.OrdinalIgnoreCase)) > 0)
                     {
                         log?.Debug("{Prefix}: intermediate certificate {Thumbprint:l} is already stored as '{Name:l}'", LogPrefix, thumbprint, name);
+                    }
+                }
+
+                // Virtual Services are only read to reassign a replaced certificate. A failure is reported after the certificate is deployed.
+                var toReassign = new List<VirtualService>();
+                string virtualServicesError = null;
+
+                if (settings.Reassign && replace)
+                {
+                    try
+                    {
+                        var virtualServices = await client.ListVirtualServices(cancellationToken);
+                        toReassign = virtualServices.Where(vs => vs.Certificates.Contains(settings.CertName, StringComparer.OrdinalIgnoreCase)).ToList();
+
+                        log?.Debug("{Prefix}: found {Count} Virtual Services, to reassign the certificate on: {Reassign:l}", LogPrefix, virtualServices.Count,
+                            toReassign.Any() ? string.Join(", ", toReassign.Select(vs => vs.Label)) : "none");
+                    }
+                    catch (LoadMasterApiException exp)
+                    {
+                        virtualServicesError = $"Kemp LoadMaster: could not list the Virtual Services on the LoadMaster to reassign the certificate: {exp.Message}";
                     }
                 }
 
@@ -204,7 +246,18 @@ namespace Certify.Providers.DeploymentTasks
                         preview.Append('.');
                     }
 
+                    if (toReassign.Any())
+                    {
+                        preview.Append($" Would unassign and reassign it on Virtual Service{(toReassign.Count == 1 ? "" : "s")} {string.Join(", ", toReassign.Select(vs => vs.Label))}.");
+                    }
+
                     results.Add(new ActionResult(preview.ToString(), true));
+
+                    if (virtualServicesError != null)
+                    {
+                        results.Add(new ActionResult(virtualServicesError, false));
+                    }
+
                     return results;
                 }
 
@@ -237,6 +290,39 @@ namespace Certify.Providers.DeploymentTasks
                 }
 
                 results.Add(new ActionResult($"Kemp LoadMaster: certificate '{settings.CertName}' {(replace ? "replaced" : "added")}. {(replace ? "" : "Assign it to the required Virtual Services on the LoadMaster.")}".Trim(), true));
+
+                if (virtualServicesError != null)
+                {
+                    log?.Debug("{Prefix}: {Error:l}", LogPrefix, virtualServicesError);
+                    results.Add(new ActionResult(virtualServicesError, false));
+                }
+
+                foreach (var vs in toReassign)
+                {
+                    // cancelling stops before the next Virtual Service. One which is started is finished, so it is not left without the certificate.
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    log?.Information($"Kemp LoadMaster: reassigning certificate '{settings.CertName}' on Virtual Service {vs.Label}");
+
+                    var unassign = await client.SetVirtualServiceCertificates(vs, vs.Certificates.Where(c => !string.Equals(c, settings.CertName, StringComparison.OrdinalIgnoreCase)), null);
+                    if (!unassign.IsSuccess)
+                    {
+                        results.Add(new ActionResult($"Kemp LoadMaster: could not unassign certificate '{settings.CertName}' from Virtual Service {vs.Label} to reassign it: {unassign.Message}", false));
+                        continue;
+                    }
+
+                    // the Virtual Service is without the certificate until this succeeds, so it is tried twice
+                    var reassign = await client.SetVirtualServiceCertificates(vs, vs.Certificates, settings.CertName);
+                    if (!reassign.IsSuccess)
+                    {
+                        reassign = await client.SetVirtualServiceCertificates(vs, vs.Certificates, settings.CertName);
+                    }
+
+                    results.Add(reassign.IsSuccess
+                        ? new ActionResult($"Kemp LoadMaster: certificate '{settings.CertName}' reassigned on Virtual Service {vs.Label}.", true)
+                        : new ActionResult($"Kemp LoadMaster: certificate '{settings.CertName}' was unassigned from Virtual Service {vs.Label} and could not be reassigned: {reassign.Message}. Assign it to the Virtual Service on the LoadMaster.", false));
+                }
+
                 return results;
             }
             catch (LoadMasterApiException exp)
@@ -279,14 +365,24 @@ namespace Certify.Providers.DeploymentTasks
             return $"certify-{label}-{intermediate.Thumbprint}";
         }
 
-        private static (string AddressText, Uri Address, string CertName, bool AllowInvalidTls) GetSettings(DeploymentTaskExecutionParams execParams)
+        private static (string AddressText, Uri Address, string CertName, bool AllowInvalidTls, bool Reassign) GetSettings(DeploymentTaskExecutionParams execParams)
         {
             var parameters = execParams.Settings.Parameters;
             var addressText = parameters.FirstOrDefault(c => c.Key == "lm_address")?.Value?.Trim();
             var certName = parameters.FirstOrDefault(c => c.Key == "cert_name")?.Value?.Trim();
             _ = bool.TryParse(parameters.FirstOrDefault(c => c.Key == "allow_invalid_tls")?.Value, out var allowInvalidTls);
+            _ = bool.TryParse(parameters.FirstOrDefault(c => c.Key == "reassign_virtual_services")?.Value, out var reassign);
 
-            return (addressText, NetworkDevice.ParseAddress(addressText), certName, allowInvalidTls);
+            return (addressText, NetworkDevice.ParseAddress(addressText), certName, allowInvalidTls, reassign);
+        }
+
+        /// <summary>
+        /// A Virtual Service as listvs reports it: Name is its Service Name (NickName), which may be empty or shared with others, and Certificates
+        /// the names of those assigned to it
+        /// </summary>
+        private sealed record VirtualService(string Index, string Name, string Address, string Port, List<string> Certificates)
+        {
+            public string Label => string.IsNullOrEmpty(Name) ? $"{Address}:{Port}" : $"'{Name}' ({Address}:{Port})";
         }
 
         /// <summary>
@@ -388,6 +484,64 @@ namespace Certify.Providers.DeploymentTasks
                     return null;
                 }
             }
+
+            public async Task<List<VirtualService>> ListVirtualServices(CancellationToken cancellationToken)
+            {
+                using var response = await _http.GetAsync(GetRequestUri("listvs", null), cancellationToken);
+                var result = await ReadResult("listvs", response);
+
+                if (!result.IsSuccess)
+                {
+                    throw new LoadMasterApiException(result.Message);
+                }
+
+                // <Success><Data><VS><Index>1</Index><VSAddress>10.0.0.1</VSAddress><VSPort>443</VSPort><NickName>Web</NickName><CertFile>one two</CertFile>...</VS>...</Data></Success>
+                return result.Xml?.Descendants("VS")
+                    .Where(vs => !string.IsNullOrEmpty(vs.Element("Index")?.Value))
+                    .Select(vs => new VirtualService(vs.Element("Index").Value, vs.Element("NickName")?.Value?.Trim(), vs.Element("VSAddress")?.Value, vs.Element("VSPort")?.Value, CertificateNames(vs.Element("CertFile")?.Value)))
+                    .ToList() ?? new List<VirtualService>();
+            }
+
+            /// <summary>
+            /// Set the full list of certificates assigned to a Virtual Service. Failures to reach the LoadMaster are returned rather than thrown, so the
+            /// other Virtual Services are still updated. If mustInclude is set, the Virtual Service the LoadMaster returns has to list that certificate.
+            /// The request cannot be cancelled and ends at the client's timeout, as stopping part way through reassigning leaves a Virtual Service
+            /// without its certificate.
+            /// </summary>
+            public async Task<(bool IsSuccess, string Message)> SetVirtualServiceCertificates(VirtualService virtualService, IEnumerable<string> certificates, string mustInclude)
+            {
+                try
+                {
+                    var query = new Dictionary<string, string> { { "vs", virtualService.Index }, { "CertFile", string.Join(" ", certificates) } };
+                    using var response = await _http.GetAsync(GetRequestUri("modvs", query), CancellationToken.None);
+                    var result = await ReadResult("modvs", response);
+
+                    _log?.Debug("{Prefix}: setting the certificates of Virtual Service {Label:l} (index {Index:l}) to '{Certificates:l}' {Outcome:l}", LogPrefix, virtualService.Label, virtualService.Index,
+                        query["CertFile"], result.IsSuccess ? "succeeded" : "failed: " + result.Message);
+
+                    if (!result.IsSuccess)
+                    {
+                        return (false, result.Message);
+                    }
+
+                    // modvs can succeed without applying a setting, so the Virtual Service it returns is checked:
+                    // <Success><Data><Index>1</Index>...<CertFile>one two</CertFile>...</Data></Success>
+                    var updated = result.Xml?.Root?.Element("Success")?.Element("Data");
+                    if (mustInclude != null && updated?.Element("Index") != null && !CertificateNames(updated.Element("CertFile")?.Value).Contains(mustInclude, StringComparer.OrdinalIgnoreCase))
+                    {
+                        return (false, "the LoadMaster did not apply the change");
+                    }
+
+                    return (true, result.Message);
+                }
+                catch (Exception exp) when (exp is LoadMasterApiException || exp is HttpRequestException || exp is TaskCanceledException)
+                {
+                    _log?.Debug("{Prefix}: could not set the certificates of Virtual Service {Label:l}: {Error:l}", LogPrefix, virtualService.Label, exp.Message);
+                    return (false, exp is TaskCanceledException ? "the request timed out" : exp.Message);
+                }
+            }
+
+            private static List<string> CertificateNames(string certFile) => (certFile ?? "").Split((char[])null, StringSplitOptions.RemoveEmptyEntries).ToList();
 
             public async Task<(bool IsSuccess, string Message, XDocument Xml)> Post(string command, Dictionary<string, string> query, string body, CancellationToken cancellationToken)
             {
